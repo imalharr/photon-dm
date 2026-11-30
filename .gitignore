@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Cargo lock for libraries is optional, keep Cargo.lock tracked for binaries
+# Cargo.lock
+
+# Editors and IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+*.iml
+
+# Temporary download test files
+*.part
