@@ -39,6 +39,17 @@ cargo clippy --workspace -- -D warnings
 cargo fmt --check
 ```
 
+## Benchmarks (rough)
+
+Measured on a single home connection on CachyOS Linux using the release build (`target/release/photon`) against `https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz` (141.06 MiB / 147,906,904 bytes). Both runs produced identical SHA-256 hashes (`b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb`).
+
+| Connections | Elapsed | Average speed |
+| ----------- | ------- | ------------- |
+| `-c 1`      | 23.20s  | 6.08 MiB/s    |
+| `-c 16`     | 12.16s  | 11.60 MiB/s   |
+
+Caveat: these numbers are specific to my network, route, and time of day. Opening 16 connections is not always faster: servers that do not throttle per-connection bandwidth will see little gain, and some hosts (for example `proof.ovh.net` during testing) cap concurrent connections per IP and drop excess streams.
+
 ## Roadmap
 
 1. **Phase 1: Engine + CLI** (current) - Core multi-connection HTTP(S) engine, probing, positional file writes, retry with backoff, pause/cancel, and a CLI for verification.
