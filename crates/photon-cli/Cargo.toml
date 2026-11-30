@@ -1,0 +1,20 @@
+[package]
+name = "photon-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Command-line interface for the Photon download manager"
+
+[[bin]]
+name = "photon"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+indicatif.workspace = true
+photon-engine = { path = "../photon-engine" }
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
