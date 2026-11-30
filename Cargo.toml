@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/photon-engine",
+    "crates/photon-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["Meghmalhar Bhowmick"]
+repository = "https://github.com/imalharr/photon-dm"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+thiserror = "2"
+tracing = "0.1"
+futures-util = "0.3"
+url = "2"
+rand = "0.8"
+bytes = "1"
+percent-encoding = "2"
+httpdate = "1"
+clap = { version = "4", features = ["derive"] }
+indicatif = "0.17"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+axum = "0.8"
+sha2 = "0.10"
+tempfile = "3"
