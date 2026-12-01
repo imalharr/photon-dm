@@ -10,6 +10,7 @@ description = "Core state, queues, scheduler, checksums, and local IPC for Photo
 [dependencies]
 chrono.workspace = true
 libc.workspace = true
+librqbit.workspace = true
 md-5.workspace = true
 photon-engine = { path = "../photon-engine" }
 rusqlite.workspace = true

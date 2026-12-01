@@ -10,7 +10,12 @@ import {
   NATIVE_HOST_NAME,
 } from "../shared/constants.js";
 import { buildAddMessage, buildHelloMessage } from "../shared/messages.js";
-import { filterBatchLinks, isHttpUrl, shouldInterceptDownload } from "../shared/rules.js";
+import {
+  filterBatchLinks,
+  isHttpUrl,
+  isMagnetUrl,
+  shouldInterceptDownload,
+} from "../shared/rules.js";
 import { loadSettings, saveSettings } from "../shared/storage.js";
 import type { PopupStatus, RuntimeMessage } from "../shared/types.js";
 
@@ -166,7 +171,7 @@ export async function handleContextMenuClick(
   tab?: BrowserTab,
 ): Promise<void> {
   if (info.menuItemId === MENU_DOWNLOAD_LINK) {
-    if (info.linkUrl && isHttpUrl(info.linkUrl)) {
+    if (info.linkUrl && (isHttpUrl(info.linkUrl) || isMagnetUrl(info.linkUrl))) {
       await sendUrlToHost({
         url: info.linkUrl,
         referrer: info.pageUrl || tab?.url,
@@ -271,6 +276,19 @@ export function registerListeners(): void {
       const ts = typeof msg.timestamp === "number" ? msg.timestamp : Date.now();
       void recordAltClick(ts)
         .then(() => sendResponse({ ok: true }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+
+    if (msg.type === "magnet_click") {
+      void loadSettings()
+        .then(async (settings) => {
+          if (!settings.enabled || !isMagnetUrl(msg.url)) {
+            return false;
+          }
+          return sendUrlToHost({ url: msg.url, referrer: msg.referrer });
+        })
+        .then((ok) => sendResponse({ ok }))
         .catch(() => sendResponse({ ok: false }));
       return true;
     }

@@ -41,6 +41,28 @@ export function isHttpUrl(urlStr: string): boolean {
   return extractHostname(urlStr) !== null;
 }
 
+export function isMagnetUrl(urlStr: string): boolean {
+  return /^magnet:/i.test(urlStr.trim());
+}
+
+export function isTorrentCandidate(candidate: DownloadCandidate): boolean {
+  if (isMagnetUrl(candidate.url)) {
+    return true;
+  }
+  const ext = extractExtension(candidate.filename, candidate.url);
+  if (ext === "torrent") {
+    return true;
+  }
+  if (
+    candidate.mime &&
+    candidate.mime.split(";")[0]?.trim().toLowerCase() ===
+      "application/x-bittorrent"
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function domainMatches(hostname: string, pattern: string): boolean {
   const host = hostname.trim().toLowerCase();
   const norm = normalizeDomain(pattern);
@@ -98,6 +120,10 @@ export function shouldInterceptDownload(
     return { intercept: false, reason: "alt_bypass" };
   }
 
+  if (isMagnetUrl(candidate.url)) {
+    return { intercept: true, reason: "matched" };
+  }
+
   const hostname = extractHostname(candidate.url);
   if (!hostname) {
     return { intercept: false, reason: "unsupported_scheme" };
@@ -110,7 +136,10 @@ export function shouldInterceptDownload(
     return { intercept: false, reason: "excluded_domain" };
   }
 
+  const isTorrent = isTorrentCandidate(candidate);
+
   if (
+    !isTorrent &&
     settings.minSizeBytes > 0 &&
     typeof candidate.size === "number" &&
     Number.isFinite(candidate.size) &&
@@ -169,6 +198,11 @@ export function filterBatchLinks(
   for (const rawUrl of urls) {
     const trimmed = rawUrl.trim();
     if (!trimmed || seen.has(trimmed)) {
+      continue;
+    }
+    if (isMagnetUrl(trimmed)) {
+      seen.add(trimmed);
+      result.push(trimmed);
       continue;
     }
     const hostname = extractHostname(trimmed);

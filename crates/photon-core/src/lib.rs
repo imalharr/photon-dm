@@ -10,6 +10,7 @@ pub mod manager;
 pub mod models;
 pub mod post_action;
 pub mod schedule;
+pub mod torrent;
 
 use std::path::PathBuf;
 

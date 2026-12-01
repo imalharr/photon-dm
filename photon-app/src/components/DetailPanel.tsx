@@ -1,4 +1,3 @@
-import { Copy, ExternalLink, FolderOpen, Pause, Play, RotateCcw } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import { CATEGORY_LABELS, type SegmentSnapshot } from "../types";
@@ -6,15 +5,15 @@ import {
   displayName,
   formatBytes,
   formatSpeed,
-  formatTimestamp,
   fullSavePath,
+  isTorrentDownload,
   progressPercent,
   statusLabel,
 } from "../utils/format";
 
 function SpeedSparkline({ samples }: { samples: number[] }) {
-  const width = 288;
-  const height = 64;
+  const width = 300;
+  const height = 56;
   const pad = 4;
 
   if (samples.length < 2) {
@@ -55,14 +54,16 @@ function SpeedSparkline({ samples }: { samples: number[] }) {
       <polyline
         fill="none"
         stroke="var(--accent)"
-        strokeWidth="1.5"
+        strokeWidth="1.75"
+        strokeLinejoin="round"
+        strokeLinecap="round"
         points={points}
       />
     </svg>
   );
 }
 
-function SegmentMap({
+function SegmentBlocks({
   segments,
   totalSize,
   fallbackPercent,
@@ -73,17 +74,24 @@ function SegmentMap({
   fallbackPercent: number;
   status: string;
 }) {
+  const isOk = status === "completed" || status === "verified";
+
   if (segments.length === 0) {
+    const count = 12;
+    const filled = (fallbackPercent / 100) * count;
     return (
-      <div className="segment-map" aria-label="Segment progress map">
-        <div className="segment-slot" style={{ flex: 1 }}>
-          <div
-            className={`segment-slot-fill ${
-              status === "completed" || status === "verified" ? "seg-completed" : ""
-            }`}
-            style={{ width: `${fallbackPercent}%` }}
-          />
-        </div>
+      <div className="segment-blocks" aria-label="Segment progress map">
+        {Array.from({ length: count }, (_, i) => {
+          const pct = Math.max(0, Math.min(1, filled - i)) * 100;
+          return (
+            <div key={i} className="segment-block">
+              <div
+                className={`segment-block-fill ${isOk ? "seg-completed" : ""}`}
+                style={{ width: `${pct}%` }}
+              />
+            </div>
+          );
+        })}
       </div>
     );
   }
@@ -91,23 +99,27 @@ function SegmentMap({
   const total =
     totalSize && totalSize > 0
       ? totalSize
-      : segments.reduce((acc, s) => acc + (s.end !== null ? s.end - s.start + 1 : 1), 0);
+      : segments.reduce(
+          (acc, s) => acc + (s.end !== null ? s.end - s.start + 1 : 1),
+          0,
+        );
 
   return (
-    <div className="segment-map" aria-label="Per-segment progress map">
+    <div className="segment-blocks" aria-label="Per-segment progress map">
       {segments.map((seg) => {
-        const segLen = seg.end !== null ? Math.max(1, seg.end - seg.start + 1) : 1;
+        const segLen =
+          seg.end !== null ? Math.max(1, seg.end - seg.start + 1) : 1;
         const pct = Math.min(100, (seg.bytes_done / segLen) * 100);
         const flexGrow = total > 0 ? segLen / total : 1 / segments.length;
         return (
           <div
             key={seg.id}
-            className="segment-slot"
+            className="segment-block"
             style={{ flexGrow }}
             title={`Segment ${seg.id + 1}: ${formatBytes(seg.bytes_done)} / ${formatBytes(segLen)} (${seg.state})`}
           >
             <div
-              className={`segment-slot-fill seg-${seg.state}`}
+              className={`segment-block-fill seg-${isOk ? "completed" : seg.state}`}
               style={{ width: `${pct}%` }}
             />
           </div>
@@ -122,7 +134,12 @@ export function DetailPanel() {
   const selectedIds = useAppStore((s) => s.selectedIds);
   const metricsById = useAppStore((s) => s.metricsById);
   const queues = useAppStore((s) => s.queues);
+  const clearSelection = useAppStore((s) => s.clearSelection);
   const setErrorBanner = useAppStore((s) => s.setErrorBanner);
+
+  if (selectedIds.length === 0) {
+    return null;
+  }
 
   const selectedId = selectedIds.length === 1 ? selectedIds[0] : null;
   const dl = selectedId ? downloads.find((d) => d.id === selectedId) : undefined;
@@ -130,11 +147,21 @@ export function DetailPanel() {
   if (!dl) {
     return (
       <aside className="detail-panel" aria-label="Download details">
-        <div className="empty-state">
-          {selectedIds.length > 1
-            ? `${selectedIds.length} downloads selected`
-            : "Select a download to inspect details"}
+        <div className="detail-header-row">
+          <h2 className="detail-title">{selectedIds.length} downloads selected</h2>
+          <button
+            type="button"
+            className="esc-btn"
+            onClick={clearSelection}
+            title="Clear selection (Esc)"
+          >
+            Esc
+          </button>
         </div>
+        <p className="detail-caption">
+          Use the toolbar actions above to pause, resume, cancel, or remove all
+          selected items.
+        </p>
       </aside>
     );
   }
@@ -143,6 +170,7 @@ export function DetailPanel() {
   const pct = progressPercent(dl);
   const savePath = fullSavePath(dl);
   const queueName = queues.find((q) => q.id === dl.queue_id)?.name ?? dl.queue_id;
+  const currentSpeed = metrics?.speed_bps ?? 0;
   const peakSpeed =
     metrics && metrics.speed_history.length > 0
       ? Math.max(...metrics.speed_history)
@@ -151,27 +179,90 @@ export function DetailPanel() {
     dl.status === "completed" ||
     dl.status === "verified" ||
     dl.status === "checksum_mismatch";
+  const torrent = isTorrentDownload(dl);
+  const connCount = metrics?.active_connections ?? 0;
 
   const copyUrl = async () => {
     try {
       await navigator.clipboard.writeText(dl.url);
     } catch {
-      // Fallback ignored in headless environments
+      // Ignore in headless environments
     }
   };
 
   return (
     <aside className="detail-panel" aria-label="Download details">
-      <div className="detail-header">
-        <h2 className="detail-title" title={displayName(dl)}>
-          {displayName(dl)}
-        </h2>
-        <span className={`status-text status-${dl.status}`}>
-          {statusLabel(dl.status)} ({pct.toFixed(1)}%)
-        </span>
-      </div>
+      <div className="detail-body">
+        <div className="detail-header">
+          <div className="detail-header-row">
+            <h2 className="detail-title" title={displayName(dl)}>
+              {displayName(dl)}
+            </h2>
+            <button
+              type="button"
+              className="esc-btn"
+              onClick={clearSelection}
+              title="Close details (Esc)"
+            >
+              Esc
+            </button>
+          </div>
+          <span className={`detail-status status-${dl.status}`}>
+            {statusLabel(dl.status)} · {pct.toFixed(0)}%
+          </span>
+        </div>
 
-      {dl.error && <div className="detail-error">{dl.error}</div>}
+        {dl.error && <div className="detail-error">{dl.error}</div>}
+
+        <div className="detail-section">
+          <span className="detail-label">
+            {torrent ? `PEERS · ${connCount}` : `CONNECTIONS · ${connCount}`}
+          </span>
+          <SegmentBlocks
+            segments={metrics?.segments ?? []}
+            totalSize={dl.size}
+            fallbackPercent={pct}
+            status={dl.status}
+          />
+          <span className="detail-caption">
+            {torrent
+              ? "BitTorrent transfer verified piece by piece."
+              : "Each block is the byte range one connection is filling."}
+          </span>
+        </div>
+
+        <div className="detail-section">
+          <span className="detail-label">SPEED · LAST 60 S</span>
+          <SpeedSparkline samples={metrics?.speed_history ?? []} />
+          <span className="detail-speed-summary">
+            {formatSpeed(currentSpeed)} now · {formatSpeed(peakSpeed)} peak
+          </span>
+        </div>
+
+        <dl className="detail-kv">
+          <dt>Source</dt>
+          <dd className="detail-mono" title={dl.url}>
+            {dl.url}
+          </dd>
+
+          <dt>Save to</dt>
+          <dd className="detail-mono" title={savePath}>
+            {dl.dir}
+            {dl.file_missing ? " (missing on disk)" : ""}
+          </dd>
+
+          <dt>Queue</dt>
+          <dd>{queueName}</dd>
+
+          <dt>Category</dt>
+          <dd>{CATEGORY_LABELS[dl.category]}</dd>
+
+          <dt>Checksum</dt>
+          <dd className="detail-mono">
+            {dl.checksum_actual ?? dl.checksum_expected ?? "None set"}
+          </dd>
+        </dl>
+      </div>
 
       <div className="detail-actions">
         {(dl.status === "downloading" ||
@@ -184,7 +275,6 @@ export function DetailPanel() {
               void api.pauseDownload(dl.id).catch((e) => setErrorBanner(String(e)))
             }
           >
-            <Pause size={13} aria-hidden="true" />
             Pause
           </button>
         )}
@@ -198,7 +288,6 @@ export function DetailPanel() {
               void api.resumeDownload(dl.id).catch((e) => setErrorBanner(String(e)))
             }
           >
-            <Play size={13} aria-hidden="true" />
             Resume
           </button>
         )}
@@ -212,7 +301,6 @@ export function DetailPanel() {
               void api.retryDownload(dl.id).catch((e) => setErrorBanner(String(e)))
             }
           >
-            <RotateCcw size={13} aria-hidden="true" />
             Retry
           </button>
         )}
@@ -224,7 +312,6 @@ export function DetailPanel() {
               void api.openFile(savePath).catch((e) => setErrorBanner(String(e)))
             }
           >
-            <ExternalLink size={13} aria-hidden="true" />
             Open file
           </button>
         )}
@@ -235,86 +322,12 @@ export function DetailPanel() {
             void api.openFolder(dl.dir).catch((e) => setErrorBanner(String(e)))
           }
         >
-          <FolderOpen size={13} aria-hidden="true" />
           Open folder
         </button>
         <button type="button" className="btn" onClick={() => void copyUrl()}>
-          <Copy size={13} aria-hidden="true" />
           Copy URL
         </button>
       </div>
-
-      <div className="detail-section">
-        <span className="detail-label">Segments</span>
-        <SegmentMap
-          segments={metrics?.segments ?? []}
-          totalSize={dl.size}
-          fallbackPercent={pct}
-          status={dl.status}
-        />
-        <span className="detail-value detail-mono">
-          {formatBytes(dl.bytes_done)} / {formatBytes(dl.size)}
-        </span>
-      </div>
-
-      <div className="detail-section">
-        <span className="detail-label">
-          Speed ({formatSpeed(metrics?.speed_bps ?? 0)} | peak {formatSpeed(peakSpeed)})
-        </span>
-        <SpeedSparkline samples={metrics?.speed_history ?? []} />
-      </div>
-
-      <div className="detail-grid">
-        <div className="detail-section">
-          <span className="detail-label">Connections</span>
-          <span className="detail-value detail-mono">
-            {metrics?.active_connections ?? 0}
-          </span>
-        </div>
-        <div className="detail-section">
-          <span className="detail-label">Queue</span>
-          <span className="detail-value">{queueName}</span>
-        </div>
-        <div className="detail-section">
-          <span className="detail-label">Category</span>
-          <span className="detail-value">{CATEGORY_LABELS[dl.category]}</span>
-        </div>
-        <div className="detail-section">
-          <span className="detail-label">Added</span>
-          <span className="detail-value detail-mono">
-            {formatTimestamp(dl.created_at)}
-          </span>
-        </div>
-      </div>
-
-      <div className="detail-section">
-        <span className="detail-label">URL</span>
-        <span className="detail-value detail-mono">{dl.url}</span>
-      </div>
-
-      <div className="detail-section">
-        <span className="detail-label">Save path</span>
-        <span className="detail-value detail-mono">
-          {savePath}
-          {dl.file_missing ? " (missing on disk)" : ""}
-        </span>
-      </div>
-
-      {(dl.checksum_expected || dl.checksum_actual) && (
-        <div className="detail-section">
-          <span className="detail-label">Checksum</span>
-          {dl.checksum_expected && (
-            <span className="detail-value detail-mono">
-              Expected: {dl.checksum_expected}
-            </span>
-          )}
-          {dl.checksum_actual && (
-            <span className="detail-value detail-mono">
-              Actual: {dl.checksum_actual}
-            </span>
-          )}
-        </div>
-      )}
     </aside>
   );
 }

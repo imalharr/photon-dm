@@ -77,4 +77,5 @@ export interface PopupStatus {
 export type RuntimeMessage =
   | { type: "get_status" }
   | { type: "set_enabled"; enabled: boolean }
-  | { type: "alt_click"; timestamp: number };
+  | { type: "alt_click"; timestamp: number }
+  | { type: "magnet_click"; url: string; referrer?: string };

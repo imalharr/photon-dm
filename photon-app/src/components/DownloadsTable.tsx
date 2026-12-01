@@ -13,7 +13,12 @@ import {
 } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
-import type { DownloadRecord, SidebarFilter, SortColumn } from "../types";
+import type {
+  DownloadRecord,
+  SegmentSnapshot,
+  SidebarFilter,
+  SortColumn,
+} from "../types";
 import {
   displayName,
   formatBytes,
@@ -21,28 +26,22 @@ import {
   formatSpeed,
   formatTimestamp,
   fullSavePath,
+  isTorrentDownload,
   progressPercent,
   statusLabel,
 } from "../utils/format";
 
-interface ColumnDef {
-  id: SortColumn;
-  label: string;
-  defaultWidth: number;
-  minWidth: number;
-}
-
-const COLUMNS: ColumnDef[] = [
-  { id: "name", label: "Name", defaultWidth: 280, minWidth: 140 },
-  { id: "size", label: "Size", defaultWidth: 96, minWidth: 72 },
-  { id: "progress", label: "Progress", defaultWidth: 168, minWidth: 120 },
-  { id: "speed", label: "Speed", defaultWidth: 104, minWidth: 80 },
-  { id: "eta", label: "ETA", defaultWidth: 80, minWidth: 64 },
-  { id: "status", label: "Status", defaultWidth: 116, minWidth: 88 },
-  { id: "added", label: "Added", defaultWidth: 128, minWidth: 100 },
+const SORT_COLUMNS: { id: SortColumn; label: string }[] = [
+  { id: "name", label: "Name" },
+  { id: "size", label: "Size" },
+  { id: "progress", label: "Progress" },
+  { id: "speed", label: "Speed" },
+  { id: "eta", label: "ETA" },
+  { id: "status", label: "Status" },
+  { id: "added", label: "Added" },
 ];
 
-const ROW_HEIGHT = 34;
+const ROW_HEIGHT = 76;
 
 function matchesFilter(dl: DownloadRecord, filter: SidebarFilter): boolean {
   if (filter.kind === "queue") return dl.queue_id === filter.queueId;
@@ -66,6 +65,67 @@ function matchesFilter(dl: DownloadRecord, filter: SidebarFilter): boolean {
   }
 }
 
+function RowSegmentStrip({
+  segments,
+  totalSize,
+  pct,
+  status,
+}: {
+  segments: SegmentSnapshot[];
+  totalSize: number | null;
+  pct: number;
+  status: string;
+}) {
+  const isOk = status === "completed" || status === "verified";
+  const isErr = status === "failed" || status === "checksum_mismatch";
+
+  if (segments.length > 0) {
+    const total =
+      totalSize && totalSize > 0
+        ? totalSize
+        : segments.reduce(
+            (acc, s) => acc + (s.end !== null ? s.end - s.start + 1 : 1),
+            0,
+          );
+    return (
+      <div className="row-seg-strip" aria-hidden="true">
+        {segments.map((seg) => {
+          const segLen =
+            seg.end !== null ? Math.max(1, seg.end - seg.start + 1) : 1;
+          const segPct = Math.min(100, (seg.bytes_done / segLen) * 100);
+          const flexGrow = total > 0 ? segLen / total : 1 / segments.length;
+          return (
+            <div key={seg.id} className="row-seg-slot" style={{ flexGrow }}>
+              <div
+                className={`row-seg-fill ${isOk ? "is-ok" : isErr ? "is-err" : ""}`}
+                style={{ width: `${segPct}%` }}
+              />
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  const slotCount = 8;
+  const filledUnits = (pct / 100) * slotCount;
+  return (
+    <div className="row-seg-strip" aria-hidden="true">
+      {Array.from({ length: slotCount }, (_, i) => {
+        const slotFill = Math.max(0, Math.min(1, filledUnits - i)) * 100;
+        return (
+          <div key={i} className="row-seg-slot" style={{ flex: 1 }}>
+            <div
+              className={`row-seg-fill ${isOk ? "is-ok" : isErr ? "is-err" : ""}`}
+              style={{ width: `${slotFill}%` }}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 interface ContextMenuState {
   x: number;
   y: number;
@@ -83,15 +143,8 @@ export function DownloadsTable() {
   const selectedIds = useAppStore((s) => s.selectedIds);
   const toggleSort = useAppStore((s) => s.toggleSort);
   const selectRow = useAppStore((s) => s.selectRow);
+  const openAddDialog = useAppStore((s) => s.openAddDialog);
   const setErrorBanner = useAppStore((s) => s.setErrorBanner);
-
-  const [colWidths, setColWidths] = useState<Record<SortColumn, number>>(() => {
-    const init = {} as Record<SortColumn, number>;
-    for (const col of COLUMNS) {
-      init[col.id] = col.defaultWidth;
-    }
-    return init;
-  });
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -120,7 +173,7 @@ export function DownloadsTable() {
     });
 
     const dir = sortDirection === "asc" ? 1 : -1;
-    const sorted = [...filtered].sort((a, b) => {
+    return [...filtered].sort((a, b) => {
       switch (sortColumn) {
         case "name":
           return displayName(a).localeCompare(displayName(b)) * dir;
@@ -136,7 +189,8 @@ export function DownloadsTable() {
         case "eta": {
           const etaVal = (d: DownloadRecord) => {
             const spd = metricsById[d.id]?.speed_bps ?? 0;
-            if (!d.size || spd <= 0 || d.bytes_done >= d.size) return Number.MAX_SAFE_INTEGER;
+            if (!d.size || spd <= 0 || d.bytes_done >= d.size)
+              return Number.MAX_SAFE_INTEGER;
             return (d.size - d.bytes_done) / spd;
           };
           return (etaVal(a) - etaVal(b)) * dir;
@@ -147,7 +201,6 @@ export function DownloadsTable() {
           return (a.created_at - b.created_at) * dir;
       }
     });
-    return sorted;
   }, [downloads, filter, searchQuery, sortColumn, sortDirection, metricsById]);
 
   const visibleIds = useMemo(() => rows.map((r) => r.id), [rows]);
@@ -159,22 +212,6 @@ export function DownloadsTable() {
     overscan: 12,
     initialRect: { width: 1000, height: 600 },
   });
-
-  const totalTableWidth = COLUMNS.reduce((sum, col) => sum + colWidths[col.id], 0);
-
-  const startResize = (col: ColumnDef, startX: number) => {
-    const startWidth = colWidths[col.id];
-    const onMove = (e: MouseEvent) => {
-      const next = Math.max(col.minWidth, startWidth + (e.clientX - startX));
-      setColWidths((prev) => ({ ...prev, [col.id]: next }));
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
 
   const runAction = async (fn: () => Promise<void>) => {
     try {
@@ -204,185 +241,186 @@ export function DownloadsTable() {
       : [contextMenu.record]
     : [];
 
+  const queueNameById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const q of queues) map.set(q.id, q.name);
+    return map;
+  }, [queues]);
+
+  const buildMetaLine = (dl: DownloadRecord): string => {
+    const metrics = metricsById[dl.id];
+    const speed = metrics?.speed_bps ?? 0;
+    const conns = metrics?.active_connections ?? 0;
+    const torrent = isTorrentDownload(dl);
+    const qName = queueNameById.get(dl.queue_id) ?? "Default";
+
+    if (dl.status === "downloading" || dl.status === "probing") {
+      const parts: string[] = [];
+      if (dl.size !== null) {
+        parts.push(`${formatBytes(dl.bytes_done)} of ${formatBytes(dl.size)}`);
+      } else if (dl.bytes_done > 0) {
+        parts.push(formatBytes(dl.bytes_done));
+      } else {
+        parts.push(torrent ? "Fetching torrent metadata..." : "Probing...");
+      }
+      if (speed > 0) parts.push(formatSpeed(speed));
+      const eta = formatEta(dl.bytes_done, dl.size, speed);
+      if (eta !== "--") parts.push(`${eta} left`);
+      if (conns > 0) {
+        parts.push(
+          torrent
+            ? `${conns} ${conns === 1 ? "peer" : "peers"}`
+            : `${conns} ${conns === 1 ? "connection" : "connections"}`,
+        );
+      }
+      if (torrent) parts.push("Torrent");
+      return parts.join(" · ");
+    }
+
+    if (dl.status === "completed" || dl.status === "verified") {
+      const parts: string[] = [formatBytes(dl.size ?? dl.bytes_done)];
+      parts.push(dl.status === "verified" ? "Checksum verified" : "Completed");
+      if (dl.finished_at) parts.push(`finished ${formatTimestamp(dl.finished_at)}`);
+      if (dl.file_missing) parts.push("missing on disk");
+      return parts.join(" · ");
+    }
+
+    if (dl.status === "failed" || dl.status === "checksum_mismatch") {
+      const reason = dl.error ? `Failed: ${dl.error}` : statusLabel(dl.status);
+      const sizeStr =
+        dl.size !== null
+          ? `${formatBytes(dl.bytes_done)} of ${formatBytes(dl.size)}`
+          : formatBytes(dl.bytes_done);
+      return `${reason} · ${sizeStr}`;
+    }
+
+    const parts: string[] = [`${qName} queue`];
+    if (dl.size !== null) parts.push(formatBytes(dl.size));
+    parts.push(statusLabel(dl.status));
+    if (torrent) parts.push("Torrent");
+    return parts.join(" · ");
+  };
+
   return (
     <div className="table-pane">
-      <div className="table-scroll-x">
-        <div
-          className="table-header"
-          role="row"
-          style={{ minWidth: totalTableWidth }}
-        >
-          {COLUMNS.map((col) => {
+      {rows.length > 0 && (
+        <div className="sort-strip" role="row" aria-label="Sort downloads">
+          <span className="sort-strip-label">Sort</span>
+          {SORT_COLUMNS.map((col) => {
             const isSorted = sortColumn === col.id;
             return (
-              <div
+              <button
                 key={col.id}
-                className="th-cell"
-                role="columnheader"
-                aria-sort={
-                  isSorted
-                    ? sortDirection === "asc"
-                      ? "ascending"
-                      : "descending"
-                    : "none"
-                }
-                style={{ width: colWidths[col.id] }}
+                type="button"
+                className={`sort-pill ${isSorted ? "active" : ""}`}
+                onClick={() => toggleSort(col.id)}
               >
-                <button
-                  type="button"
-                  className="th-sort-btn"
-                  onClick={() => toggleSort(col.id)}
-                >
-                  <span>{col.label}</span>
-                  {isSorted &&
-                    (sortDirection === "asc" ? (
-                      <ArrowUp size={12} aria-hidden="true" />
-                    ) : (
-                      <ArrowDown size={12} aria-hidden="true" />
-                    ))}
-                </button>
-                <div
-                  className="col-resizer"
-                  role="separator"
-                  aria-orientation="vertical"
-                  aria-label={`Resize ${col.label} column`}
-                  onMouseDown={(e) => {
-                    e.preventDefault();
-                    startResize(col, e.clientX);
-                  }}
-                />
-              </div>
+                <span>{col.label}</span>
+                {isSorted &&
+                  (sortDirection === "asc" ? (
+                    <ArrowUp size={11} aria-hidden="true" />
+                  ) : (
+                    <ArrowDown size={11} aria-hidden="true" />
+                  ))}
+              </button>
             );
           })}
         </div>
+      )}
 
-        <div
-          ref={scrollContainerRef}
-          className="table-body-scroll"
-          role="grid"
-          aria-label="Downloads list"
-          style={{ minWidth: totalTableWidth }}
-        >
-          {rows.length === 0 ? (
-            <div className="empty-state">
-              <span>No downloads match the current view.</span>
-              <span>Click Add or drop a URL onto the window to start.</span>
-            </div>
-          ) : (
-            <div
-              style={{
-                height: rowVirtualizer.getTotalSize(),
-                minWidth: totalTableWidth,
-                position: "relative",
-              }}
+      <div
+        ref={scrollContainerRef}
+        className="table-body-scroll"
+        role="grid"
+        aria-label="Downloads list"
+      >
+        {rows.length === 0 ? (
+          <div className="empty-state">
+            <h2 className="empty-state-title">No downloads yet</h2>
+            <p className="empty-state-copy">
+              Click Add, drop a link or .torrent file onto this window, or let the
+              browser extension send downloads here.
+            </p>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => openAddDialog("")}
             >
-              {rowVirtualizer.getVirtualItems().map((vRow) => {
-                const dl = rows[vRow.index];
-                if (!dl) return null;
-                const isSelected = selectedIds.includes(dl.id);
-                const name = displayName(dl);
-                const pct = progressPercent(dl);
-                const speed = metricsById[dl.id]?.speed_bps ?? 0;
-                const eta = formatEta(dl.bytes_done, dl.size, speed);
-                const isFinished =
-                  dl.status === "completed" ||
-                  dl.status === "verified" ||
-                  dl.status === "checksum_mismatch";
+              Add download
+            </button>
+          </div>
+        ) : (
+          <div
+            style={{
+              height: rowVirtualizer.getTotalSize(),
+              width: "100%",
+              position: "relative",
+            }}
+          >
+            {rowVirtualizer.getVirtualItems().map((vRow) => {
+              const dl = rows[vRow.index];
+              if (!dl) return null;
+              const isSelected = selectedIds.includes(dl.id);
+              const name = displayName(dl);
+              const pct = progressPercent(dl);
+              const metrics = metricsById[dl.id];
+              const isFinished =
+                dl.status === "completed" ||
+                dl.status === "verified" ||
+                dl.status === "checksum_mismatch";
 
-                return (
-                  <div
-                    key={dl.id}
-                    role="row"
-                    aria-selected={isSelected}
-                    tabIndex={0}
-                    className={`table-row ${isSelected ? "selected" : ""}`}
-                    style={{
-                      transform: `translateY(${vRow.start}px)`,
-                      width: totalTableWidth,
-                    }}
-                    onClick={(e) =>
+              return (
+                <div
+                  key={dl.id}
+                  role="row"
+                  aria-selected={isSelected}
+                  tabIndex={0}
+                  className={`dl-row ${isSelected ? "selected" : ""}`}
+                  style={{
+                    transform: `translateY(${vRow.start}px)`,
+                    height: ROW_HEIGHT,
+                  }}
+                  onClick={(e) =>
+                    selectRow(dl.id, visibleIds, {
+                      shift: e.shiftKey,
+                      ctrl: e.ctrlKey || e.metaKey,
+                    })
+                  }
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
                       selectRow(dl.id, visibleIds, {
                         shift: e.shiftKey,
                         ctrl: e.ctrlKey || e.metaKey,
-                      })
+                      });
                     }
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        selectRow(dl.id, visibleIds, {
-                          shift: e.shiftKey,
-                          ctrl: e.ctrlKey || e.metaKey,
-                        });
-                      }
-                    }}
-                    onDoubleClick={() => {
-                      if (isFinished && !dl.file_missing) {
-                        void runAction(() => api.openFile(fullSavePath(dl)));
-                      }
-                    }}
-                    onContextMenu={(e) => openContextMenu(e, dl)}
-                  >
-                    <div
-                      className="td-cell"
-                      style={{ width: colWidths.name }}
-                      title={name}
-                    >
+                  }}
+                  onDoubleClick={() => {
+                    if (isFinished && !dl.file_missing) {
+                      void runAction(() => api.openFile(fullSavePath(dl)));
+                    }
+                  }}
+                  onContextMenu={(e) => openContextMenu(e, dl)}
+                >
+                  <div className="dl-row-top">
+                    <span className="dl-row-name" title={name}>
                       {name}
-                    </div>
-                    <div
-                      className="td-cell td-mono"
-                      style={{ width: colWidths.size }}
-                      title={dl.size !== null ? `${dl.size} bytes` : "Unknown size"}
-                    >
-                      {formatBytes(dl.size)}
-                    </div>
-                    <div
-                      className="td-cell"
-                      style={{ width: colWidths.progress }}
-                    >
-                      <div className="progress-cell">
-                        <div className="progress-track">
-                          <div
-                            className={`progress-fill status-${dl.status}`}
-                            style={{ width: `${pct}%` }}
-                          />
-                        </div>
-                        <span className="progress-pct">{pct.toFixed(0)}%</span>
-                      </div>
-                    </div>
-                    <div
-                      className="td-cell td-mono"
-                      style={{ width: colWidths.speed }}
-                    >
-                      {formatSpeed(speed)}
-                    </div>
-                    <div
-                      className="td-cell td-mono"
-                      style={{ width: colWidths.eta }}
-                    >
-                      {eta}
-                    </div>
-                    <div
-                      className="td-cell"
-                      style={{ width: colWidths.status }}
-                      title={dl.error ?? statusLabel(dl.status)}
-                    >
-                      <span className={`status-text status-${dl.status}`}>
-                        {statusLabel(dl.status)}
-                      </span>
-                    </div>
-                    <div
-                      className="td-cell td-mono"
-                      style={{ width: colWidths.added }}
-                    >
-                      {formatTimestamp(dl.created_at)}
-                    </div>
+                    </span>
                   </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+                  <div className="dl-row-meta" title={buildMetaLine(dl)}>
+                    {buildMetaLine(dl)}
+                  </div>
+                  <RowSegmentStrip
+                    segments={metrics?.segments ?? []}
+                    totalSize={dl.size}
+                    pct={pct}
+                    status={dl.status}
+                  />
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {contextMenu && (
@@ -392,28 +430,22 @@ export function DownloadsTable() {
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={(e) => e.stopPropagation()}
         >
-          <button
-            type="button"
-            role="menuitem"
-            className="context-menu-item"
-            disabled={
-              contextTargets.length !== 1 ||
-              contextMenu.record.file_missing ||
-              !(
-                contextMenu.record.status === "completed" ||
-                contextMenu.record.status === "verified" ||
-                contextMenu.record.status === "checksum_mismatch"
-              )
-            }
-            onClick={() => {
-              const p = fullSavePath(contextMenu.record);
-              setContextMenu(null);
-              void runAction(() => api.openFile(p));
-            }}
-          >
-            <ExternalLink size={13} aria-hidden="true" />
-            Open file
-          </button>
+          {contextMenu.record.status === "completed" ||
+          contextMenu.record.status === "verified" ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="context-menu-item"
+              onClick={() => {
+                const target = contextMenu.record;
+                setContextMenu(null);
+                void runAction(() => api.openFile(fullSavePath(target)));
+              }}
+            >
+              <ExternalLink size={13} aria-hidden="true" />
+              Open file
+            </button>
+          ) : null}
 
           <button
             type="button"

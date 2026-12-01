@@ -2,6 +2,17 @@
 
 use thiserror::Error;
 
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut out = err.to_string();
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        out.push_str(": ");
+        out.push_str(&src.to_string());
+        cur = src.source();
+    }
+    out
+}
+
 /// All errors that can occur during configuration, probing, or downloading.
 #[derive(Debug, Error)]
 pub enum DownloadError {
@@ -28,7 +39,7 @@ pub enum DownloadError {
     },
 
     /// Transport or client error from `reqwest`.
-    #[error("HTTP client error: {0}")]
+    #[error("HTTP client error: {}", format_error_chain(.0))]
     Http(#[from] reqwest::Error),
 
     /// Server responded with an unexpected HTTP status code.

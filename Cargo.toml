@@ -17,7 +17,8 @@ repository = "https://github.com/imalharr/photon-dm"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "http2"] }
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "stream", "http2"] }
+librqbit = { version = "9.1", default-features = false, features = ["default-tls"] }
 thiserror = "2"
 tracing = "0.1"
 futures-util = "0.3"

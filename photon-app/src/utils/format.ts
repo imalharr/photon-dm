@@ -110,6 +110,14 @@ export function statusLabel(status: DownloadState): string {
   }
 }
 
+export function isTorrentDownload(dl: DownloadRecord): boolean {
+  const urlLower = dl.url.trim().toLowerCase();
+  if (urlLower.startsWith("magnet:") || urlLower.endsWith(".torrent")) {
+    return true;
+  }
+  return Boolean(dl.filename && dl.filename.toLowerCase().endsWith(".torrent"));
+}
+
 export function parseUrlLines(raw: string): { valid: string[]; invalid: string[] } {
   const valid: string[] = [];
   const invalid: string[] = [];
@@ -118,9 +126,27 @@ export function parseUrlLines(raw: string): { valid: string[]; invalid: string[]
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
+    if (/^magnet:/i.test(trimmed)) {
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        valid.push(trimmed);
+      }
+      continue;
+    }
+    if (!trimmed.includes("://") && /\.torrent$/i.test(trimmed)) {
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        valid.push(trimmed);
+      }
+      continue;
+    }
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      if (
+        parsed.protocol === "http:" ||
+        parsed.protocol === "https:" ||
+        (parsed.protocol === "file:" && /\.torrent$/i.test(parsed.pathname))
+      ) {
         const normalized = parsed.toString();
         if (!seen.has(normalized)) {
           seen.add(normalized);

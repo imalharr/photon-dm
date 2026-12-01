@@ -1,4 +1,4 @@
-import { Pause, Play, Plus, Search, Trash2, X } from "lucide-react";
+import { Search } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 
@@ -89,7 +89,6 @@ export function Toolbar() {
           className="btn btn-primary"
           onClick={() => openAddDialog("")}
         >
-          <Plus size={14} aria-hidden="true" />
           Add
         </button>
 
@@ -105,7 +104,6 @@ export function Toolbar() {
           }
           title="Pause selected"
         >
-          <Pause size={14} aria-hidden="true" />
           Pause
         </button>
 
@@ -121,7 +119,6 @@ export function Toolbar() {
           }
           title="Resume selected"
         >
-          <Play size={14} aria-hidden="true" />
           Resume
         </button>
 
@@ -141,7 +138,6 @@ export function Toolbar() {
           }
           title="Cancel selected"
         >
-          <X size={14} aria-hidden="true" />
           Cancel
         </button>
 
@@ -152,7 +148,6 @@ export function Toolbar() {
           onClick={() => void runOnSelected((id) => api.removeDownload(id, false))}
           title="Remove selected from list"
         >
-          <Trash2 size={14} aria-hidden="true" />
           Remove
         </button>
       </div>

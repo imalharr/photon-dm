@@ -20,8 +20,20 @@ export function App() {
   const refreshAll = useAppStore((s) => s.refreshAll);
   const applyEventBatch = useAppStore((s) => s.applyEventBatch);
   const openAddDialog = useAppStore((s) => s.openAddDialog);
+  const clearSelection = useAppStore((s) => s.clearSelection);
+  const addDialogOpen = useAppStore((s) => s.addDialogOpen);
 
   const [draggingOver, setDraggingOver] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !addDialogOpen && activeView === "downloads") {
+        clearSelection();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [addDialogOpen, activeView, clearSelection]);
 
   useEffect(() => {
     const theme = settings?.theme ?? "dark";
@@ -66,6 +78,10 @@ export function App() {
           setDraggingOver(false);
           const collected: string[] = [];
           for (const path of event.payload.paths) {
+            if (/\.torrent$/i.test(path)) {
+              collected.push(path);
+              continue;
+            }
             try {
               const urls = await api.readUrlsFromFile(path);
               collected.push(...urls);
