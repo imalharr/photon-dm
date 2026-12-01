@@ -293,6 +293,36 @@ impl ProgressTracker {
         }
     }
 
+    /// Updates the victim segment's upper bound and appends a newly stolen segment.
+    pub fn record_steal(
+        &self,
+        victim_id: usize,
+        new_victim_end: Option<u64>,
+        new_id: usize,
+        new_start: u64,
+        new_end: u64,
+    ) {
+        let maybe_event = {
+            let mut guard = self.lock_inner();
+            if let Some(victim) = guard.segments.get_mut(victim_id) {
+                victim.end = new_victim_end;
+            }
+            if guard.segments.len() == new_id {
+                guard.segments.push(SegmentProgress {
+                    id: new_id,
+                    start: new_start,
+                    end: Some(new_end),
+                    bytes_done: 0,
+                    state: SegmentState::Active,
+                });
+            }
+            maybe_snapshot_throttled(&mut guard)
+        };
+        if let Some(event) = maybe_event {
+            let _ = self.tx.send(event);
+        }
+    }
+
     /// Sets the terminal or lifecycle download status and emits immediately.
     pub fn finish_status(&self, status: DownloadStatus) {
         let event = {
