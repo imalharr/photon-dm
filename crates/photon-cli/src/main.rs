@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use photon_engine::{
-    DEFAULT_MAX_CONNECTIONS, DownloadConfig, DownloadError, DownloadStatus, Downloader,
-    MAX_CONNECTIONS_LIMIT, ProgressEvent,
+    DEFAULT_MAX_CONNECTIONS, DownloadConfig, DownloadError, DownloadHandle, DownloadStatus,
+    Downloader, MAX_CONNECTIONS_LIMIT, ProgressEvent, inspect_part,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -19,11 +19,16 @@ const KIB: f64 = 1024.0;
 #[command(
     name = "photon",
     version,
-    about = "Multi-connection HTTP(S) download manager"
+    about = "Multi-connection HTTP(S) download manager",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
 )]
 struct Cli {
-    /// URL to download.
-    url: String,
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// URL to download (automatically resumes if a matching .part and sidecar exist).
+    url: Option<String>,
 
     /// Output directory for the downloaded file.
     #[arg(short = 'o', long = "output", value_name = "DIR", default_value = ".")]
@@ -42,6 +47,34 @@ struct Cli {
     /// Extra HTTP header in "Key: Value" format (repeatable).
     #[arg(long = "header", value_name = "K: V", value_parser = parse_header)]
     headers: Vec<(String, String)>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Resume an interrupted download from its .part file.
+    Resume {
+        /// Path to the .part file to resume.
+        part_file: PathBuf,
+
+        /// Maximum number of concurrent connections if the download must restart (1..=32).
+        #[arg(
+            short = 'c',
+            long = "connections",
+            value_name = "CONNECTIONS",
+            default_value_t = DEFAULT_MAX_CONNECTIONS,
+            value_parser = parse_connections
+        )]
+        connections: usize,
+
+        /// Extra HTTP header in "Key: Value" format (repeatable).
+        #[arg(long = "header", value_name = "K: V", value_parser = parse_header)]
+        headers: Vec<(String, String)>,
+    },
+    /// Inspect a .part file and its .part.photon sidecar state.
+    Inspect {
+        /// Path to the .part file to inspect.
+        part_file: PathBuf,
+    },
 }
 
 fn parse_connections(raw: &str) -> Result<usize, String> {
@@ -78,23 +111,128 @@ async fn main() -> ExitCode {
 
     let cli = Cli::parse();
 
-    let config = DownloadConfig {
-        max_connections: cli.connections,
-        extra_headers: cli.headers,
-        output_dir: cli.output,
-        ..DownloadConfig::default()
-    };
-
-    let downloader = match Downloader::new(config) {
-        Ok(d) => d,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return ExitCode::FAILURE;
+    match cli.command {
+        Some(Command::Inspect { part_file }) => run_inspect(part_file),
+        Some(Command::Resume {
+            part_file,
+            connections,
+            headers,
+        }) => {
+            let output_dir = part_file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map_or_else(|| PathBuf::from("."), PathBuf::from);
+            let config = DownloadConfig {
+                max_connections: connections,
+                extra_headers: headers,
+                output_dir,
+                ..DownloadConfig::default()
+            };
+            let downloader = match Downloader::new(config) {
+                Ok(d) => d,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let handle = downloader.resume(&part_file);
+            drive_download(handle).await
         }
-    };
+        None => {
+            let Some(url) = cli.url else {
+                eprintln!("error: missing <URL> or subcommand (try 'photon --help')");
+                return ExitCode::FAILURE;
+            };
+            let config = DownloadConfig {
+                max_connections: cli.connections,
+                extra_headers: cli.headers,
+                output_dir: cli.output,
+                ..DownloadConfig::default()
+            };
+            let downloader = match Downloader::new(config) {
+                Ok(d) => d,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let handle = downloader.start(url);
+            drive_download(handle).await
+        }
+    }
+}
 
+fn run_inspect(part_file: PathBuf) -> ExitCode {
+    let info = inspect_part(&part_file);
+    println!("Part file:  {}", info.part_path.display());
+    println!("Sidecar:    {}", info.sidecar_path.display());
+    println!("Resumable:  {}", if info.resumable { "yes" } else { "no" });
+    if let Some(reason) = &info.reason {
+        println!("Reason:     {reason}");
+    }
+    if let Some(url) = &info.url {
+        println!("URL:        {url}");
+    }
+    if let Some(final_url) = &info.final_url
+        && info.url.as_deref() != Some(final_url.as_str())
+    {
+        println!("Final URL:  {final_url}");
+    }
+    match info.total_size {
+        Some(total) if total > 0 => {
+            let pct = (info.bytes_done as f64 / total as f64 * 100.0).min(100.0);
+            println!(
+                "Progress:   {} / {} bytes ({pct:.1}%)",
+                info.bytes_done, total
+            );
+        }
+        Some(0) => {
+            println!("Progress:   0 / 0 bytes (100.0%)");
+        }
+        None => {
+            println!("Progress:   {} / ? bytes", info.bytes_done);
+        }
+        _ => {}
+    }
+    if info.clamped_to_part_len {
+        println!("Note:       part file was shorter than sidecar; progress clamped to file length");
+    }
+    if let Some(etag) = &info.etag {
+        println!("ETag:       {etag}");
+    }
+    if let Some(lm) = &info.last_modified {
+        println!("Modified:   {lm}");
+    }
+    if !info.segments.is_empty() {
+        println!("Segments:   {}", info.segments.len());
+        for seg in &info.segments {
+            match (seg.end, seg.len()) {
+                (Some(end), Some(len)) => {
+                    println!(
+                        "  [{}] {}..={}  ({} / {} bytes)",
+                        seg.id,
+                        seg.start,
+                        end,
+                        seg.bytes_done(),
+                        len
+                    );
+                }
+                _ => {
+                    println!(
+                        "  [{}] {}..  ({} bytes)",
+                        seg.id,
+                        seg.start,
+                        seg.bytes_done()
+                    );
+                }
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+async fn drive_download(handle: DownloadHandle) -> ExitCode {
     let started = Instant::now();
-    let handle = downloader.start(cli.url);
     let controller = handle.controller();
     let mut progress_rx = handle.progress();
 
@@ -110,6 +248,7 @@ async fn main() -> ExitCode {
 
     let mut cancelled_by_user = false;
     let mut progress_open = true;
+    let mut printed_restart = false;
     let mut finish_fut = Box::pin(handle.await_finish());
 
     let result = loop {
@@ -120,6 +259,10 @@ async fn main() -> ExitCode {
             changed = progress_rx.changed(), if progress_open => {
                 if changed.is_ok() {
                     let snapshot = progress_rx.borrow().clone();
+                    if !printed_restart && let Some(reason) = &snapshot.restarted_reason {
+                        bar.println(format!("Restarting download from scratch: {reason}"));
+                        printed_restart = true;
+                    }
                     update_bar(&bar, &snapshot);
                 } else {
                     progress_open = false;
@@ -177,6 +320,13 @@ fn update_bar(bar: &ProgressBar, event: &ProgressEvent) {
     match event.status {
         DownloadStatus::Probing => {
             bar.set_message("Probing URL...");
+        }
+        DownloadStatus::Restarted => {
+            let reason = event
+                .restarted_reason
+                .as_deref()
+                .unwrap_or("remote file changed");
+            bar.set_message(format!("Restarting ({reason})..."));
         }
         DownloadStatus::Downloading => {
             if let Some(total) = event.total {
