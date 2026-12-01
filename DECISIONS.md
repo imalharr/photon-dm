@@ -26,3 +26,25 @@ This file records design decisions made during unattended implementation phases.
 ### 5. Per-attempt control channel for clean restarts
 - Decision: Inside `execute_transfer`, bridge user `Pause`/`Cancel` signals into a per-attempt control channel so sibling `Abort` signals triggered by `RemoteFileChanged` do not poison the outer control channel when the download restarts cleanly.
 - Reason: Allows a resume attempt rejected with HTTP 200 to stop sibling workers, delete the stale `.part` + sidecar, re-probe, and complete a fresh download while keeping user `Pause`/`Cancel` responsive throughout.
+
+## Phase 3: Work-Stealing + Adaptive Connections
+
+### 1. Half-open reserved bounds for race-free work-stealing
+- Decision: Represent each dynamic segment internally as a half-open interval `[start, end_exclusive)` protected by a short-held per-segment mutex storing `end_exclusive`, `reserved_up_to`, and `written_up_to`. Before calling `writer.write_at`, a worker reserves its chunk (`reserved_up_to = current + allowed`). Thieves only steal above `reserved_up_to`.
+- Reason: Prevents any overlap between an in-flight positional write on the victim and a newly stolen range on the thief, even when `min_segment_size` is smaller than an HTTP stream chunk. Using half-open bounds also lets a full takeover of a 0-byte stalled segment be represented cleanly as `start == end_exclusive` without integer underflow.
+
+### 2. Sidecar serialization with dynamic segments
+- Decision: Keep `SIDECAR_VERSION = 1`. When `CheckpointTracker` snapshots a segmented download, it reads all dynamic segments atomically from `SegmentCoordinator`, omits empty taken-over segments, sorts by `start` ascending, and re-indexes `id` from `0..n` before writing `.part.photon`.
+- Reason: Preserves backward compatibility with Phase 2 sidecar validation (contiguous sorted segments tiling `0..total_size` with zero gaps or overlaps) while guaranteeing that every checkpoint after work-stealing is directly resumable.
+
+### 3. Per-host connection limit key format and worker retirement
+- Decision: Key `host_limits.json` by lowercase hostname for default ports (`http:80`, `https:443`) and `host:port` for non-default ports. When a worker receives HTTP 429, HTTP 503, connection refused, or connection reset while more than 1 worker is live, that worker retires, decrements the active limit, and requeues its segment (carrying over any `Retry-After` deadline as `not_before`). When only 1 worker remains, it falls back to standard retry with backoff instead of retiring.
+- Reason: Local test servers on different ports do not collide, real hosts on standard ports share a single entry, servers that reject the N+1th simultaneous connection settle cleanly at N active connections without failing the download, and `Retry-After` delays are still respected when all connections are rate-limited.
+
+### 4. Token-bucket speed limiter debt model
+- Decision: Implement `SpeedLimiter` as an async token bucket with a small burst window (50 ms, clamped to 4 KiB..64 KiB) starting at 0 tokens. Both a per-download limiter (adjustable live via `DownloadHandle::set_speed_limit`) and a `Downloader`-wide global limiter are applied after each written chunk via `CompositeLimiter`. Rate updates notify sleeping tasks immediately.
+- Reason: Starting with zero initial burst avoids throughput overshoot on short (10 MiB) capped downloads, keeps accuracy well within 15 percent of the configured cap, and lets `set_speed_limit(0)` uncap a sleeping download immediately.
+
+### 5. Slow-connection detection and idle worker waiting
+- Decision: Sample per-segment EMA throughput on the 1-second background tick and track `slow_since` whenever an active segment stays below 25 percent of the peer median speed (retaining the last known peer median when faster peers finish). Once a segment stays slow for `slow_connection_threshold` (default 10 seconds), waiting workers wake up and steal its upper half (down to a 32 KiB floor) or take over its remaining range.
+- Reason: Idle workers wait on a `Notify` without holding open HTTP connections, so a single crippled straggler smaller than `2 * min_segment_size` is still rescued instead of stalling the entire download.
