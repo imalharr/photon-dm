@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Noto Sans", sans-serif;
   --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
@@ -43,6 +44,7 @@
 
 @media (prefers-color-scheme: light) {
   :root[data-theme="system"] {
+    color-scheme: light;
     --bg-app: #f4f5f7;
     --bg-surface: #ffffff;
     --bg-elevated: #f9fafb;
@@ -70,6 +72,7 @@
 }
 
 :root[data-theme="light"] {
+  color-scheme: light;
   --bg-app: #f4f5f7;
   --bg-surface: #ffffff;
   --bg-elevated: #f9fafb;

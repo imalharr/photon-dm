@@ -34,7 +34,8 @@ build() {
 
   cd "$srcdir/$pkgname-$pkgver"
   export CARGO_TARGET_DIR=target
-  cargo build --release --locked -p photon-app -p photon-host -p photon-cli
+  cargo build --release --locked -p photon-app --features tauri/custom-protocol
+  cargo build --release --locked -p photon-host -p photon-cli
 }
 
 package() {

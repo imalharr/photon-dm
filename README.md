@@ -21,7 +21,7 @@ Implemented in `0.1.0`:
 
 ## Screenshots
 
-Screenshots are not included yet because `v0.1.0` was assembled in an unattended headless run where interactive window captures could not be taken. Real desktop screenshots will be added after manual visual review on Hyprland.
+![Photon main window](assets/screenshots/main-window.png)
 
 ## Architecture
 
@@ -61,7 +61,8 @@ Requires a recent stable Rust toolchain (`rustc`, `cargo`), Node.js 22+ / `npm`,
 
 ```bash
 cd photon-app && npm ci && npm run build && cd ..
-cargo build --release
+cargo build --release -p photon-app --features tauri/custom-protocol
+cargo build --release -p photon-cli -p photon-host
 ```
 
 Run the desktop app:
