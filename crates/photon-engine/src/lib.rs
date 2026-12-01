@@ -162,12 +162,11 @@ fn build_http_client(
                 reason: err.to_string(),
             }
         })?;
-        let header_value = HeaderValue::from_str(value.trim()).map_err(|err| {
-            DownloadError::InvalidHeader {
+        let header_value =
+            HeaderValue::from_str(value.trim()).map_err(|err| DownloadError::InvalidHeader {
                 name: name.clone(),
                 reason: err.to_string(),
-            }
-        })?;
+            })?;
         default_headers.append(header_name, header_value);
     }
 

@@ -816,11 +816,7 @@ async fn run_core_add(
     }
 }
 
-fn run_core_list(
-    queue: Option<String>,
-    status: Option<String>,
-    db: Option<PathBuf>,
-) -> ExitCode {
+fn run_core_list(queue: Option<String>, status: Option<String>, db: Option<PathBuf>) -> ExitCode {
     let cfg = build_core_config(db, false);
     let manager = match Manager::new(cfg) {
         Ok(m) => m,

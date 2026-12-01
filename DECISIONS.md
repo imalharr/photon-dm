@@ -48,3 +48,25 @@ This file records design decisions made during unattended implementation phases.
 ### 5. Slow-connection detection and idle worker waiting
 - Decision: Sample per-segment EMA throughput on the 1-second background tick, also record completed peer throughput in `mark_completed` (so fast peers finishing under 400 ms still establish a baseline median), and track `slow_since` whenever an active segment stays below 25 percent of the peer median speed. Once a segment stays slow for `slow_connection_threshold` (default 10 seconds), waiting workers wake up and take over its entire unreserved remainder in one shot (signaling `DynamicSegment::wait_exhausted` so the stalled HTTP stream drops immediately instead of waiting for `read_timeout`); if the taken-over range is large, other idle workers split it via standard work-stealing.
 - Reason: Idle workers wait on a `Notify` without holding open HTTP connections, fast peers that finish quickly still inform the median, and taking over the full unreserved remainder avoids paying another full `slow_connection_threshold` delay per halving.
+
+## Phase 4: Core (Queues, Scheduler, Persistence, IPC)
+
+### 1. Ephemeral headers in `photon-engine` for cookie isolation
+- Decision: Added `DownloadOptions` (`start_with_options`, `resume_with_options`) to `photon-engine` with a dedicated `ephemeral_headers` field and an optional per-queue `SpeedLimiter`. `ephemeral_headers` are attached only to that download's HTTP client and are never copied into `DownloadConfig::extra_headers` or written to `.part.photon` sidecar files.
+- Reason: Keeps cookie values out of `.part.photon` sidecars and logs while still sharing `Downloader`'s global speed limiter and per-host connection limit store across all managed downloads.
+
+### 2. Cookie persistence opt-in and `AuthRequired` recovery state
+- Decision: Store `had_cookies` alongside nullable `cookies_ref` in SQLite. When `settings.keep_cookies_for_resume` is `false` (default), cookies are kept only in `Manager`'s in-memory map (`memory_cookies`) and `cookies_ref` remains `NULL`. On restart, resuming a download that had in-memory cookies transitions it to `DownloadState::AuthRequired` and returns `CoreError::AuthRequired` instead of making an unauthenticated request; `Manager::supply_cookies` lets the caller provide fresh cookies and resume.
+- Reason: Prevents leaking session cookies to disk by default while giving the UI and CLI a clear, actionable state when a cookie-protected download needs re-authentication after restart.
+
+### 3. Overnight schedule windows and injectable clock
+- Decision: Represent weekly schedules with a 7-bit weekday bitmask (`Mon`..`Sun`) and `start_minute`/`stop_minute` in `0..=1440`. When `start_minute > stop_minute`, the window wraps overnight from `start_minute` on an enabled day to `stop_minute` on the following day. `Manager` accepts a `Clock` trait (`SystemClock` in production, `FakeClock` in tests). When a queue's window closes while downloads are active, those downloads are paused with `StopReason::SchedulePause` and returned to `Queued` so they resume automatically when the window re-opens.
+- Reason: Supports typical overnight download schedules (for example 23:00 to 06:00) cleanly and makes scheduler behavior deterministically testable without real wall-clock waits.
+
+### 4. Power actions gated by explicit confirmation setting
+- Decision: `PostAction::Suspend` and `PostAction::PowerOff` invoke `systemctl suspend` and `systemctl poweroff`, respectively, only when `settings.allow_power_actions` is `true` (default `false`). `PostActionExecutor` is injected via a trait so tests verify queue-completion hooks without invoking `systemctl`.
+- Reason: Prevents accidental suspend or power-off from a misconfigured queue and keeps tests safe.
+
+### 5. Embedded CLI state access via `CoreConfig::start_scheduler`
+- Decision: Added `start_scheduler: bool` (default `true`) to `CoreConfig`. Short-lived CLI commands (`photon list`, `photon queue ...`, and `photon add` without `--wait`) construct `Manager` with `start_scheduler = false`, while `photon add --wait` enables the scheduler and waits for completion.
+- Reason: Reuses all `Manager` validation, categorization, and queue logic in `photon-cli` without spawning or interrupting background transfers during read-only or enqueue-only CLI invocations.

@@ -1019,6 +1019,7 @@ dependencies = [
  "clap",
  "futures-util",
  "indicatif",
+ "photon-core",
  "photon-engine",
  "rand 0.8.8",
  "sha2",

@@ -169,7 +169,10 @@ impl fmt::Debug for DownloadRecord {
             .field("queue_id", &self.queue_id)
             .field("category", &self.category)
             .field("referrer", &self.referrer)
-            .field("cookies_ref", &self.cookies_ref.as_ref().map(|_| "<redacted>"))
+            .field(
+                "cookies_ref",
+                &self.cookies_ref.as_ref().map(|_| "<redacted>"),
+            )
             .field("had_cookies", &self.had_cookies)
             .field("headers", &self.headers)
             .field("user_agent", &self.user_agent)

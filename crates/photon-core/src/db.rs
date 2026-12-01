@@ -219,7 +219,10 @@ INSERT INTO downloads (
     }
 
     /// Lists downloads matching `filter`, ordered by queue priority, manual position, and creation time.
-    pub fn list_downloads(&self, filter: &DownloadFilter) -> Result<Vec<DownloadRecord>, CoreError> {
+    pub fn list_downloads(
+        &self,
+        filter: &DownloadFilter,
+    ) -> Result<Vec<DownloadRecord>, CoreError> {
         let conn = self.lock();
         let mut sql = String::from("SELECT * FROM downloads WHERE 1=1");
         let mut values: Vec<rusqlite::types::Value> = Vec::new();
@@ -422,7 +425,11 @@ WHERE id = ?1
     }
 
     /// Moves a download to another queue and places it at the end of that queue's manual order.
-    pub fn move_download_to_queue(&self, download_id: &str, queue_id: &str) -> Result<(), CoreError> {
+    pub fn move_download_to_queue(
+        &self,
+        download_id: &str,
+        queue_id: &str,
+    ) -> Result<(), CoreError> {
         let next_pos = self.next_position_in_queue(queue_id)?;
         let conn = self.lock();
         let changed = conn.execute(
@@ -455,11 +462,7 @@ WHERE id = ?1
     }
 
     /// Assigns sequential `position` values to `ordered_ids` inside `queue_id`.
-    pub fn reorder_queue(
-        &self,
-        queue_id: &str,
-        ordered_ids: &[String],
-    ) -> Result<(), CoreError> {
+    pub fn reorder_queue(&self, queue_id: &str, ordered_ids: &[String]) -> Result<(), CoreError> {
         let mut conn = self.lock();
         let tx = conn.transaction()?;
         for (idx, dl_id) in ordered_ids.iter().enumerate() {
@@ -546,9 +549,8 @@ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
     /// Lists all queues with their schedules.
     pub fn list_queues(&self) -> Result<Vec<QueueRecord>, CoreError> {
         let conn = self.lock();
-        let mut stmt = conn.prepare(
-            "SELECT * FROM queues ORDER BY is_default DESC, created_at ASC, name ASC",
-        )?;
+        let mut stmt = conn
+            .prepare("SELECT * FROM queues ORDER BY is_default DESC, created_at ASC, name ASC")?;
         let rows = stmt.query_map([], row_to_queue_without_schedule)?;
         let mut out = Vec::new();
         for row in rows {
@@ -663,7 +665,10 @@ ON CONFLICT(queue_id) DO UPDATE SET
     /// Deletes the schedule for a queue, if any.
     pub fn delete_schedule(&self, queue_id: &str) -> Result<(), CoreError> {
         let conn = self.lock();
-        conn.execute("DELETE FROM schedules WHERE queue_id = ?1", params![queue_id])?;
+        conn.execute(
+            "DELETE FROM schedules WHERE queue_id = ?1",
+            params![queue_id],
+        )?;
         Ok(())
     }
 
@@ -684,7 +689,10 @@ ON CONFLICT(queue_id) DO UPDATE SET
                 let mut loaded: Settings = serde_json::from_str(&json)?;
                 // Fill in any missing category directory entries from defaults.
                 for (cat, dir) in &defaults.category_dirs {
-                    loaded.category_dirs.entry(*cat).or_insert_with(|| dir.clone());
+                    loaded
+                        .category_dirs
+                        .entry(*cat)
+                        .or_insert_with(|| dir.clone());
                 }
                 Ok(loaded)
             }
@@ -733,10 +741,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 "#,
     )?;
 
-    let current: u32 = conn
-        .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| {
-            r.get(0)
-        })?;
+    let current: u32 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )?;
 
     for migration in MIGRATIONS {
         if migration.version > current {
@@ -874,7 +883,10 @@ mod tests {
         // Re-opening is idempotent.
         drop(db);
         let db2 = Database::open(&db_path).expect("reopen db");
-        assert_eq!(db2.schema_version().expect("version"), LATEST_SCHEMA_VERSION);
+        assert_eq!(
+            db2.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
         assert_eq!(db2.list_queues().expect("list queues").len(), 1);
     }
 }

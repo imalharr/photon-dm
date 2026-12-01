@@ -35,3 +35,20 @@
   - `cargo fmt --check`: pass
   - `cargo clippy --workspace --all-targets -- -D warnings`: pass
   - `cargo test --workspace`: 60 passed, 0 failed (19 engine unit tests, 14 Phase 1 integration tests, 8 Phase 2 resume tests, 12 Phase 3 integration tests, 6 CLI tests, 1 doctest).
+
+## Phase 4: Core (Queues, Scheduler, Persistence, IPC)
+- Timestamp: 2026-12-01 07:28 IST
+- Branch: `phase-4-core`
+- Summary:
+  - Added per-download `DownloadOptions` (`start_with_options`, `resume_with_options`) to `photon-engine`, including request-only `ephemeral_headers` (never written to `.part.photon` sidecars), optional per-queue `SpeedLimiter`, `filename_override`, and probe `final_url`/`content_type` metadata on `ProgressEvent`.
+  - Created `crates/photon-core` with bundled `rusqlite` SQLite persistence in XDG data dir (`~/.local/share/photon/photon.db`), WAL mode, foreign keys, and a versioned migration runner (`schema_migrations`, version 1) covering `downloads`, `queues`, `schedules`, and `settings` plus the built-in `default` queue.
+  - Implemented `Manager` API (`add_download`, `pause`, `resume`, `cancel`, `remove`, `retry`, `list`, `get_download`, `subscribe`, `set_speed_limit`, `move_to_queue`, `reorder`, `set_priority`, `supply_cookies`, queue/schedule CRUD, settings CRUD, and `shutdown`).
+  - Implemented per-queue concurrency limits, priority + manual ordering, weekly schedules (with overnight windows and injectable `Clock`/`FakeClock`), and post-completion actions (`none`, `run_command`, `notify`, `suspend`, `power_off` via `systemctl` gated by `settings.allow_power_actions = false` by default).
+  - Implemented file categorization by extension and MIME type (`Video`, `Audio`, `Documents`, `Archives`, `Programs`, `DiskImages`, `Other`) with configurable default category folders under XDG downloads dir.
+  - Implemented async streaming SHA-256, SHA-1, and MD5 checksum verification (`Verified` / `ChecksumMismatch`), startup crash recovery (`Downloading` -> `Paused` or auto-resume via Phase 2, and `file_missing` flagging for deleted finished files), and in-memory-by-default cookie handling (`keep_cookies_for_resume` opt-in, `AuthRequired` recovery state).
+  - Implemented local Unix-socket JSON-lines IPC server (`$XDG_RUNTIME_DIR/photon.sock` or `/tmp/photon-<uid>.sock` with `0600` permissions, `Ping`/`AddDownload`/`Focus`, stale socket cleanup, single-instance detection and forwarding) and documented the protocol in `docs/ipc.md`.
+  - Extended `photon-cli` with embedded core subcommands `photon add`, `photon list`, and `photon queue <list|create|update|delete|schedule>`.
+- Test results:
+  - `cargo fmt --check`: pass
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass
+  - `cargo test --workspace`: 77 passed, 0 failed (8 core unit tests, 8 core integration tests, 1 core CLI test, 6 existing CLI tests, 19 engine unit tests, 14 Phase 1 engine tests, 8 Phase 2 resume tests, 12 Phase 3 engine tests, 1 doctest).

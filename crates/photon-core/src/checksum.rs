@@ -98,8 +98,7 @@ impl ExpectedChecksum {
             (algo, trimmed)
         };
 
-        if hex_part.len() != algorithm.hex_len()
-            || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
+        if hex_part.len() != algorithm.hex_len() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return Err(CoreError::InvalidArgument(format!(
                 "invalid {algorithm} hex digest '{hex_part}'"
@@ -167,7 +166,10 @@ pub async fn verify_file_checksum(
     }
 }
 
-fn compute_file_digest_sync(path: &Path, algorithm: ChecksumAlgorithm) -> Result<String, CoreError> {
+fn compute_file_digest_sync(
+    path: &Path,
+    algorithm: ChecksumAlgorithm,
+) -> Result<String, CoreError> {
     let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(HASH_BUF_SIZE, file);
     let mut buf = vec![0u8; HASH_BUF_SIZE];

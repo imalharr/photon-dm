@@ -63,12 +63,9 @@ async fn serve_file(
         if let Some(spec) = raw.strip_prefix("bytes=") {
             if let Some((s, e)) = spec.split_once('-') {
                 let start: usize = s.parse().unwrap_or(0);
-                let end: usize = e
-                    .parse()
-                    .ok()
-                    .map_or(total.saturating_sub(1), |v: usize| {
-                        v.min(total.saturating_sub(1))
-                    });
+                let end: usize = e.parse().ok().map_or(total.saturating_sub(1), |v: usize| {
+                    v.min(total.saturating_sub(1))
+                });
                 (StatusCode::PARTIAL_CONTENT, start, end)
             } else {
                 (StatusCode::OK, 0, total.saturating_sub(1))
@@ -241,12 +238,9 @@ async fn queue_concurrency_limit_is_respected_and_post_action_runs() {
     cfg.schedule_tick = Duration::from_millis(50);
     // Single connection per download so active HTTP requests == active downloads.
     let recorder = Arc::new(RecordingPostActions::default());
-    let manager = Manager::with_dependencies(
-        cfg,
-        Arc::new(photon_core::SystemClock),
-        recorder.clone(),
-    )
-    .expect("manager");
+    let manager =
+        Manager::with_dependencies(cfg, Arc::new(photon_core::SystemClock), recorder.clone())
+            .expect("manager");
 
     let mut settings = manager.settings();
     settings.default_max_connections = 1;
@@ -350,10 +344,7 @@ async fn schedule_window_with_fake_clock_gates_and_pauses_queue() {
 
     // Wait a few scheduler ticks; download must remain Queued outside the window.
     tokio::time::sleep(Duration::from_millis(200)).await;
-    let snapshot = manager
-        .get_download(&dl.id)
-        .expect("get")
-        .expect("exists");
+    let snapshot = manager.get_download(&dl.id).expect("get").expect("exists");
     assert_eq!(snapshot.status, DownloadState::Queued);
 
     // Move fake clock inside the window and wake scheduler.
@@ -362,7 +353,7 @@ async fn schedule_window_with_fake_clock_gates_and_pauses_queue() {
 
     wait_for_states(
         &manager,
-        &[dl.id.clone()],
+        std::slice::from_ref(&dl.id),
         |s| s == DownloadState::Completed,
         Duration::from_secs(10),
     )
@@ -417,7 +408,10 @@ async fn checksum_verification_marks_verified_and_mismatch() {
         .expect("get")
         .expect("exists");
     assert_eq!(ok_rec.status, DownloadState::Verified);
-    assert_eq!(ok_rec.checksum_actual.as_deref(), Some(good_sha256.as_str()));
+    assert_eq!(
+        ok_rec.checksum_actual.as_deref(),
+        Some(good_sha256.as_str())
+    );
     assert!(ok_rec.error.is_none());
 
     let bad_rec = manager
@@ -462,7 +456,7 @@ async fn startup_recovery_handles_crash_and_missing_finished_files() {
 
         wait_for_states(
             &manager,
-            &[finished_id.clone()],
+            std::slice::from_ref(&finished_id),
             |s| s == DownloadState::Completed,
             Duration::from_secs(10),
         )
@@ -527,7 +521,7 @@ async fn startup_recovery_handles_crash_and_missing_finished_files() {
 
         wait_for_states(
             &manager,
-            &[crashed_id.clone()],
+            std::slice::from_ref(&crashed_id),
             |s| s == DownloadState::Completed,
             Duration::from_secs(10),
         )
@@ -573,7 +567,7 @@ async fn cookies_stay_in_memory_by_default_and_fail_cleanly_after_restart() {
 
         wait_for_states(
             &manager,
-            &[dl.id.clone()],
+            std::slice::from_ref(&dl.id),
             |s| s == DownloadState::Completed,
             Duration::from_secs(10),
         )
@@ -630,7 +624,7 @@ async fn cookies_stay_in_memory_by_default_and_fail_cleanly_after_restart() {
 
         wait_for_states(
             &manager,
-            &[paused_id.clone()],
+            std::slice::from_ref(&paused_id),
             |s| s == DownloadState::Completed,
             Duration::from_secs(10),
         )
@@ -808,7 +802,11 @@ async fn reorder_priority_and_speed_limit_apis_work() {
         .set_speed_limit(SpeedLimitTarget::Queue(q.id.clone()), 256 * 1024)
         .expect("queue limit");
     assert_eq!(
-        manager.get_queue(&q.id).expect("get").expect("exists").speed_limit,
+        manager
+            .get_queue(&q.id)
+            .expect("get")
+            .expect("exists")
+            .speed_limit,
         256 * 1024
     );
 

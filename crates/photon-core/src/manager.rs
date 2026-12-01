@@ -221,9 +221,7 @@ impl Manager {
         }
 
         let checksum_expected = match req.checksum_expected.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => {
-                Some(ExpectedChecksum::parse(raw)?.canonical())
-            }
+            Some(raw) if !raw.trim().is_empty() => Some(ExpectedChecksum::parse(raw)?.canonical()),
             _ => None,
         };
 
@@ -399,8 +397,7 @@ impl Manager {
         }
 
         if dl.had_cookies && !self.has_cookies_for(&dl) {
-            let reason =
-                "cookies were kept in memory only and are unavailable after restart; supply fresh cookies to resume";
+            let reason = "cookies were kept in memory only and are unavailable after restart; supply fresh cookies to resume";
             self.inner
                 .db
                 .update_download_status(id, DownloadState::AuthRequired, Some(reason))?;
@@ -517,9 +514,10 @@ impl Manager {
         }
 
         self.inner.db.delete_download(id)?;
-        let _ = self.inner.event_tx.send(CoreEvent::DownloadRemoved {
-            id: id.to_owned(),
-        });
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::DownloadRemoved { id: id.to_owned() });
         Ok(())
     }
 
@@ -541,8 +539,7 @@ impl Manager {
         }
 
         if dl.had_cookies && !self.has_cookies_for(&dl) {
-            let reason =
-                "cookies were kept in memory only and are unavailable after restart; supply fresh cookies to retry";
+            let reason = "cookies were kept in memory only and are unavailable after restart; supply fresh cookies to retry";
             self.inner
                 .db
                 .update_download_status(id, DownloadState::AuthRequired, Some(reason))?;
@@ -590,16 +587,13 @@ impl Manager {
                     .send(CoreEvent::SettingsUpdated { settings: updated });
             }
             SpeedLimitTarget::Queue(queue_ref) => {
-                let queue = self
-                    .inner
-                    .db
-                    .update_queue(
-                        &queue_ref,
-                        &QueueUpdate {
-                            speed_limit: Some(bytes_per_sec),
-                            ..QueueUpdate::default()
-                        },
-                    )?;
+                let queue = self.inner.db.update_queue(
+                    &queue_ref,
+                    &QueueUpdate {
+                        speed_limit: Some(bytes_per_sec),
+                        ..QueueUpdate::default()
+                    },
+                )?;
                 {
                     let mut rt = self.lock_runtime();
                     rt.queue_limiters
@@ -659,9 +653,7 @@ impl Manager {
 
     /// Updates a download's scheduling priority (higher runs first).
     pub fn set_priority(&self, download_id: &str, priority: i32) -> Result<(), CoreError> {
-        self.inner
-            .db
-            .set_download_priority(download_id, priority)?;
+        self.inner.db.set_download_priority(download_id, priority)?;
         self.emit_download_updated(download_id);
         self.wake_scheduler();
         Ok(())
@@ -897,14 +889,14 @@ impl Manager {
                         self.inner.db.update_download_status(
                             &dl.id,
                             DownloadState::AuthRequired,
-                            Some(
-                                "cookies were not persisted; supply fresh cookies to resume",
-                            ),
+                            Some("cookies were not persisted; supply fresh cookies to resume"),
                         )?;
                     } else {
-                        self.inner
-                            .db
-                            .update_download_status(&dl.id, DownloadState::Queued, None)?;
+                        self.inner.db.update_download_status(
+                            &dl.id,
+                            DownloadState::Queued,
+                            None,
+                        )?;
                     }
                 } else {
                     self.inner
@@ -924,11 +916,7 @@ impl Manager {
         Ok(())
     }
 
-    fn spawn_scheduler_loop(
-        &self,
-        tick: Duration,
-        mut shutdown_rx: watch::Receiver<bool>,
-    ) {
+    fn spawn_scheduler_loop(&self, tick: Duration, mut shutdown_rx: watch::Receiver<bool>) {
         let manager = self.clone();
         tokio::spawn(async move {
             loop {
@@ -1005,8 +993,7 @@ impl Manager {
         // Resolve cookies (in-memory first, then persisted DB cookies_ref if enabled).
         let cookies = self.resolve_cookies(&dl);
         if dl.had_cookies && cookies.is_none() {
-            let reason =
-                "cookies were kept in memory only and lost after restart; supply fresh cookies to resume";
+            let reason = "cookies were kept in memory only and lost after restart; supply fresh cookies to resume";
             self.inner.db.update_download_status(
                 &dl.id,
                 DownloadState::AuthRequired,
@@ -1067,7 +1054,9 @@ impl Manager {
             self.inner.downloader.resume_with_options(part_path, opts)
         } else {
             info!(id = %dl.id, url = %dl.url, queue = %queue.name, "starting queued download");
-            self.inner.downloader.start_with_options(dl.url.clone(), opts)
+            self.inner
+                .downloader
+                .start_with_options(dl.url.clone(), opts)
         };
 
         let controller = handle.controller();
@@ -1131,14 +1120,17 @@ impl Manager {
                         );
                     }
 
-                    let _ = progress_manager.inner.event_tx.send(CoreEvent::DownloadProgress {
-                        id: progress_id.clone(),
-                        bytes_done: ev.bytes_done,
-                        total: ev.total,
-                        speed_bps: ev.speed_bps,
-                        active_connections: ev.active_connections(),
-                        status: state,
-                    });
+                    let _ = progress_manager
+                        .inner
+                        .event_tx
+                        .send(CoreEvent::DownloadProgress {
+                            id: progress_id.clone(),
+                            bytes_done: ev.bytes_done,
+                            total: ev.total,
+                            speed_bps: ev.speed_bps,
+                            active_connections: ev.active_connections(),
+                            status: state,
+                        });
                 }
             });
 
@@ -1155,10 +1147,7 @@ impl Manager {
                     let final_name = final_path
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned());
-                    let file_size = tokio::fs::metadata(&final_path)
-                        .await
-                        .ok()
-                        .map(|m| m.len());
+                    let file_size = tokio::fs::metadata(&final_path).await.ok().map(|m| m.len());
 
                     let (final_state, checksum_actual, error_msg) =
                         if let Some(expected) = checksum_expected.as_deref() {
@@ -1249,11 +1238,7 @@ impl Manager {
         if active_left > 0 {
             return;
         }
-        let queued_left = self
-            .inner
-            .db
-            .count_queued_in_queue(queue_id)
-            .unwrap_or(1);
+        let queued_left = self.inner.db.count_queued_in_queue(queue_id).unwrap_or(1);
         if queued_left > 0 {
             return;
         }
@@ -1292,10 +1277,7 @@ impl Manager {
     }
 
     fn lock_runtime(&self) -> std::sync::MutexGuard<'_, ManagerRuntime> {
-        self.inner
-            .runtime
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+        self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
