@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Photon">
+  <!-- Incoming single beam -->
+  <polygon points="32,226 176,226 206,256 176,286 32,286" fill="#2563EB"/>
+
+  <!-- Diagonal splitters feeding the upper and lower parallel rays -->
+  <polygon points="154,232 238,108 286,108 202,232" fill="#38BDF8"/>
+  <polygon points="154,280 202,280 286,404 238,404" fill="#1D4ED8"/>
+
+  <!-- Three parallel output rays -->
+  <polygon points="238,108 480,108 450,156 238,156" fill="#38BDF8"/>
+  <polygon points="206,232 480,232 450,280 206,280" fill="#2563EB"/>
+  <polygon points="238,356 450,356 480,404 238,404" fill="#1D4ED8"/>
+</svg>

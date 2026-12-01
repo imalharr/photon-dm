@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.imalharr.Photon</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>Photon</name>
+  <summary>Multi-connection HTTP(S) download manager for Linux</summary>
+
+  <description>
+    <p>
+      Photon is an open-source HTTP and HTTPS download manager written in Rust
+      for Linux desktops. It splits files across multiple parallel connections,
+      steals work from slow or stalled connections, and writes crash-safe
+      checkpoint sidecars so interrupted downloads resume without losing data.
+    </p>
+    <p>
+      Key capabilities include per-host adaptive connection limits, global and
+      per-download speed limits, SQLite-backed queues with weekly schedules,
+      file category routing, SHA-256/SHA-1/MD5 checksum verification, a system
+      tray icon, and optional browser integration for Chrome-family browsers
+      and Firefox.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">photon.desktop</launchable>
+
+  <url type="homepage">https://github.com/imalharr/photon-dm</url>
+  <url type="bugtracker">https://github.com/imalharr/photon-dm/issues</url>
+  <url type="vcs-browser">https://github.com/imalharr/photon-dm</url>
+
+  <developer id="io.github.imalharr">
+    <name>Meghmalhar Bhowmick</name>
+  </developer>
+
+  <categories>
+    <category>Network</category>
+    <category>FileTransfer</category>
+  </categories>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-12-01">
+      <description>
+        <p>Initial release of Photon with multi-connection HTTP(S) engine, crash-safe resume, dynamic work-stealing, queues and scheduling, desktop UI, CLI, and Chrome/Firefox browser integration.</p>
+      </description>
+    </release>
+  </releases>
+</component>

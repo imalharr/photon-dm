@@ -1,0 +1,99 @@
+name: Release (Draft)
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux:
+    name: Build Linux Release Artifacts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop and bundling dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            pkg-config \
+            build-essential \
+            libfuse2 \
+            zip
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build desktop frontend and Tauri bundles (AppImage + deb)
+        working-directory: photon-app
+        env:
+          NO_STRIP: "true"
+        run: |
+          npm ci
+          npm run build
+          npx tauri build --bundles appimage,deb
+
+      - name: Build CLI and native messaging host
+        run: cargo build --release --locked -p photon-cli -p photon-host
+
+      - name: Build browser extensions
+        working-directory: extension
+        run: |
+          npm ci
+          npm run build
+          npm run validate
+
+      - name: Stage release artifacts
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p release-artifacts
+
+          # Copy Tauri AppImage and .deb bundles
+          cp target/release/bundle/appimage/*.AppImage release-artifacts/
+          cp target/release/bundle/deb/*.deb release-artifacts/
+
+          # Package CLI + native host + install scripts
+          STAGE_DIR="release-stage/photon-${TAG}-linux-x86_64"
+          mkdir -p "${STAGE_DIR}/scripts"
+          cp target/release/photon target/release/photon-host "${STAGE_DIR}/"
+          cp scripts/install-native-host.sh scripts/uninstall-native-host.sh "${STAGE_DIR}/scripts/"
+          cp LICENSE README.md "${STAGE_DIR}/"
+          tar -C release-stage -czf "release-artifacts/photon-${TAG}-linux-x86_64.tar.gz" "photon-${TAG}-linux-x86_64"
+
+          # Package Chrome and Firefox MV3 extensions
+          (cd extension/dist/chrome && zip -r "../../../release-artifacts/photon-extension-chrome-${TAG}.zip" .)
+          (cd extension/dist/firefox && zip -r "../../../release-artifacts/photon-extension-firefox-${TAG}.zip" .)
+
+          # Generate checksums
+          (cd release-artifacts && sha256sum * > SHA256SUMS.txt)
+          ls -lh release-artifacts
+
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            --draft \
+            --title "Photon ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            release-artifacts/*

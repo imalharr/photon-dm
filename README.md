@@ -1,26 +1,66 @@
 # Photon
 
-Photon is an open-source, MIT-licensed download manager for Linux, built in Rust and targeting CachyOS / Arch on Wayland + Hyprland.
+Photon is an open-source, MIT-licensed multi-connection HTTP(S) download manager for Linux, written in Rust and built for CachyOS / Arch on Wayland + Hyprland.
 
-Current status: **Phase 6: browser extension (Chrome + Firefox MV3) and native messaging host (`photon-host`)**
+Current status: **v0.1.0 (Phases 1 to 7 complete)**
+
+## Features
+
+Implemented in `0.1.0`:
+
+- **Multi-connection HTTP(S) engine (`photon-engine`)**: splits range-capable downloads across up to 32 parallel connections using Tokio and `reqwest` (`rustls-tls`, HTTP/2), with preallocated positional writes and per-segment retries with exponential backoff and `Retry-After` support.
+- **Crash-safe resume**: writes versioned `.part.photon` JSON sidecars using `sync_data()` before advancing offsets and atomic temp-file renames, validates `ETag` and `Last-Modified` via `If-Range`, and recovers cleanly from missing, truncated, or corrupt sidecars.
+- **Dynamic work-stealing and slow-connection takeover**: idle workers split the largest remaining active segment so fast connections do not wait on a single slow tail; segments falling below 25% of peer median speed are handed off automatically.
+- **Adaptive per-host connection limits**: HTTP 429, HTTP 503, connection resets, and connection refusals step down concurrency per host without failing the download and persist learned limits in `$XDG_DATA_HOME/photon/host_limits.json`.
+- **Speed limits**: token-bucket rate limiting globally, per queue, and per download, adjustable while downloads are running.
+- **Queues, schedules, categories, and checksums (`photon-core`)**: SQLite-backed state (`~/.local/share/photon/photon.db`), per-queue concurrency and speed caps, priority and manual ordering, weekly active windows, post-completion actions (`none`, `run_command`, `notify`, `suspend`, `power_off` gated behind an opt-in setting), automatic folder routing by extension and MIME type, and streaming SHA-256 / SHA-1 / MD5 verification.
+- **Desktop app (`photon-app`)**: Tauri 2 + React + TypeScript UI with dark, light, and system themes, virtualized sortable/resizable table, multi-select and context menus, per-segment progress map and live SVG speed graph, multi-URL Add Download dialog with live probing, Queue Manager, Settings screen, drag-and-drop URL/file import, system tray, desktop notifications, and single-instance Unix-socket IPC (`0600`).
+- **Command-line tool (`photon-cli`)**: direct downloads, automatic resume, `resume`, `inspect`, `limits`, `add`, `list`, and `queue` subcommands.
+- **Browser integration (`photon-host` + `extension/`)**: MV3 extension for Chrome-family browsers and Firefox with size/extension/domain rules, Alt-click bypass, cookie forwarding (in-memory by default), safe fallback when the host is unavailable, link and selection context menus, popup, and options page.
+- **Zero telemetry**: makes no network requests other than user-supplied download URLs (see [SECURITY.md](SECURITY.md)).
+
+## Screenshots
+
+Screenshots are not included yet because `v0.1.0` was assembled in an unattended headless run where interactive window captures could not be taken. Real desktop screenshots will be added after manual visual review on Hyprland.
 
 ## Architecture
 
-This repository is a Cargo workspace:
+See [docs/architecture.md](docs/architecture.md) for the workspace crate diagram and [docs/ipc.md](docs/ipc.md) for the local Unix-socket IPC protocol specification.
 
-- `crates/photon-engine`: pure Rust download engine library (Tokio + reqwest with rustls). Handles probing, range splitting, dynamic work-stealing, slow-connection handling, adaptive per-host connection limits (`host_limits.json`), global/queue/per-download token-bucket speed limits, preallocated positional writes, per-segment retries, crash-safe `.part.photon` sidecar checkpointing, `If-Range` resume validation, progress reporting, and pause/cancel control.
-- `crates/photon-core`: core state and orchestration library. Manages SQLite persistence (`~/.local/share/photon/photon.db`) with versioned migrations, queues with concurrency limits and speed caps, weekly per-queue schedules, post-completion actions, category routing by file extension and MIME type, SHA-256/SHA-1/MD5 checksum verification, startup crash recovery, opt-in cookie persistence, and a local Unix-socket JSON-lines IPC server (see [docs/ipc.md](docs/ipc.md)).
-- `crates/photon-cli`: command-line frontend for running, resuming, and inspecting downloads, managing learned host limits, and testing `photon-core` queues and state in embedded mode.
-- `photon-app/`: Tauri 2 + React + TypeScript desktop app (`photon-app` crate in `photon-app/src-tauri/`). Wraps `photon-core::Manager` over Tauri commands and 10 Hz batched events, with a virtualized sortable/resizable table, per-segment map and live speed graph detail panel, multi-URL Add Download dialog with probing, Queue Manager, Settings screen, system tray, desktop notifications, drag-and-drop URL/file import, and single-instance IPC forwarding.
-- `crates/photon-host`: browser native messaging host binary (`io.github.imalharr.photon`). Reads 4-byte little-endian length-prefixed JSON frames on stdin, replies on stdout, logs to `$XDG_STATE_HOME/photon/photon-host.log` (never stdout), forwards `add` requests to the `photon-core` IPC socket, and launches `photon-app` on demand if it is not running.
-- `extension/`: shared TypeScript + esbuild MV3 browser extension building `extension/dist/chrome` (service worker, deterministic Chrome extension ID `pkpcmnhjddlikjkcncbkkbbmhnlfhfjc`) and `extension/dist/firefox` (`background.scripts`, Gecko ID `photon@imalharr.github.io`). Supports size/extension/domain rules, Alt-click bypass, cookie forwarding, safe fallback when the host is unavailable, link and selection context menus, popup status/toggle, and options page.
+## Installation
 
-## Building
+### Arch Linux / CachyOS (PKGBUILD)
 
-Requires a recent stable Rust toolchain (`rustc`, `cargo`). Building `photon-app` also requires Node.js/npm, `webkit2gtk-4.1`, `gtk3`, and `libayatana-appindicator`.
+An AUR-style `PKGBUILD` is provided in `packaging/arch/PKGBUILD`. It builds from the release tag tarball and installs `photon-app`, `photon-host`, the `photon` CLI, `photon.desktop`, hicolor icons, AppStream metainfo, and system-wide native messaging manifests for Chrome, Chromium, and Firefox.
 
 ```bash
-cd photon-app && npm install && npm run build && cd ..
+cd packaging/arch
+makepkg -si
+```
+
+### AppImage (and `.deb` on Debian / Ubuntu)
+
+Draft release builds attach an `.AppImage`, a `.deb` package, a `photon-v0.1.0-linux-x86_64.tar.gz` archive (containing `photon`, `photon-host`, and helper scripts), and packaged browser extensions.
+
+Make the AppImage executable and run it:
+
+```bash
+chmod +x Photon_*.AppImage
+./Photon_*.AppImage
+```
+
+**AppImage browser integration note**: AppImages run from a mounted read-only filesystem image and cannot auto-register browser native messaging manifests at install time. To enable the browser extension with the AppImage, extract `photon-host` and `scripts/install-native-host.sh` from the CLI/host release tarball (or build `photon-host` from source) and run:
+
+```bash
+./scripts/install-native-host.sh --binary /path/to/photon-host
+```
+
+### Building from Source
+
+Requires a recent stable Rust toolchain (`rustc`, `cargo`), Node.js 22+ / `npm`, and Linux desktop libraries (`webkit2gtk-4.1`, `gtk3`, `libayatana-appindicator`).
+
+```bash
+cd photon-app && npm ci && npm run build && cd ..
 cargo build --release
 ```
 
@@ -30,15 +70,16 @@ Run the desktop app:
 ./target/release/photon-app
 ```
 
-On Wayland/Hyprland, `photon-app` starts natively without extra environment variables on current `webkit2gtk-4.1`. If you encounter a blank window on a specific GPU/driver combination, launch with `WEBKIT_DISABLE_COMPOSITING_MODE=1 ./target/release/photon-app`.
+On Wayland/Hyprland, `photon-app` starts natively without extra environment variables on current `webkit2gtk-4.1`. If you hit a blank window on a specific GPU/driver combination, launch with `WEBKIT_DISABLE_COMPOSITING_MODE=1 ./target/release/photon-app`.
 
-Run a download with the CLI:
+To build a local AppImage (or `.deb` on Debian/Ubuntu) with the Tauri bundler:
 
 ```bash
-cargo run --release -p photon-cli -- <URL> -o ~/Downloads -c 8
+cd photon-app
+NO_STRIP=true npx tauri build --bundles appimage
 ```
 
-CLI options:
+## CLI Usage
 
 ```text
 photon <URL> [-o DIR] [-c CONNECTIONS] [-l RATE] [--header "K: V"]...
@@ -50,15 +91,21 @@ photon list [--queue QUEUE] [--status STATUS] [--db PATH]
 photon queue <list | create | update | delete | schedule> ...
 ```
 
+Example:
+
+```bash
+cargo run --release -p photon-cli -- <URL> -o ~/Downloads -c 8
+```
+
 Running `photon <URL>` automatically resumes if a matching `.part` file and `.part.photon` sidecar exist in the output directory.
 
-## Browser Integration
+## Browser Extension Setup
 
 Build the native host and both extension targets:
 
 ```bash
 cargo build --release -p photon-host
-cd extension && npm install && npm run build && npm run validate && cd ..
+cd extension && npm ci && npm run build && npm run validate && cd ..
 ```
 
 Install the native messaging host (`~/.local/bin/photon-host`) and per-browser manifests (Chrome, Chromium, Brave, Vivaldi, Edge, Opera, and Firefox):
@@ -67,18 +114,18 @@ Install the native messaging host (`~/.local/bin/photon-host`) and per-browser m
 ./scripts/install-native-host.sh
 ```
 
-Remove them at any time with `./scripts/uninstall-native-host.sh`. See [docs/extension-testing.md](docs/extension-testing.md) for loading the unpacked extension in Chrome-family browsers and as a temporary add-on in Firefox.
+Remove them at any time with `./scripts/uninstall-native-host.sh`. See [docs/extension-testing.md](docs/extension-testing.md) for loading `extension/dist/chrome` unpacked in Chrome-family browsers and `extension/dist/firefox` as a temporary add-on in Firefox.
 
 **Flatpak / Snap limitation**: browsers packaged as Flatpak or Snap run inside a sandbox and cannot launch native messaging host binaries installed in `~/.local/bin`. Use a native Linux package (for example Arch/CachyOS `firefox`, `chromium`, `google-chrome`, or `brave-bin`) for browser integration.
 
 ## Testing
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cd photon-app && npm run lint && npx tsc --noEmit && npm test && npm run build && cd ..
+cd extension && npm run lint && npx tsc --noEmit && npm test && npm run build && npm run validate && cd ..
 cargo fmt --check
-cd photon-app && npm run lint && npx tsc --noEmit && npm test && npm run build
-cd extension && npm run lint && npx tsc --noEmit && npm test && npm run build && npm run validate
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 ## Benchmarks
@@ -103,17 +150,37 @@ Measured on a single home connection on CachyOS Linux using the release build (`
 | `-c 1`      | 23.20s  | 6.08 MiB/s    |
 | `-c 16`     | 12.16s  | 11.60 MiB/s   |
 
-Caveat: internet numbers depend on the network, route, and time of day. Opening more connections helps most when a server throttles per-connection bandwidth; hosts that cap concurrent connections per IP will automatically trigger Photon's adaptive host limiter.
+Caveat: internet numbers depend on the network, route, and time of day. Opening more connections helps most when a server throttles per-connection bandwidth; hosts that cap concurrent connections per IP automatically trigger Photon's adaptive host limiter.
 
 ## Roadmap
 
-1. **Phase 1: Engine + CLI** (done) - Core multi-connection HTTP(S) engine, probing, positional file writes, retry with backoff, pause/cancel, and a CLI for verification.
-2. **Phase 2: Crash-Safe Resume** (done) - Versioned `.part.photon` sidecar persistence, atomic fsync checkpointing, `If-Range` validation, corruption/truncation safety, and CLI `resume`/`inspect` commands.
-3. **Phase 3: Work-Stealing + Adaptive Connections** (done) - Dynamic work-stealing with atomic bounds, slow-connection stealing, adaptive per-host connection limits persisted to XDG data dir, global and per-download token-bucket speed limiters with live `set_speed_limit`, and local throttled benchmarks.
-4. **Phase 4: Core Daemon + Queue + Scheduler** (done) - `photon-core` with SQLite state and versioned migrations, queues with concurrency/speed caps and priority/manual ordering, weekly scheduler, categories, checksum verification, crash recovery, opt-in cookie persistence, local Unix-socket IPC (`docs/ipc.md`), and embedded CLI subcommands (`add`, `list`, `queue`).
+### Completed (`v0.1.0`)
+
+1. **Phase 1: Engine + CLI** (done) - Multi-connection HTTP(S) engine, probing, positional file writes, retry with backoff, pause/cancel, and CLI.
+2. **Phase 2: Crash-Safe Resume** (done) - Versioned `.part.photon` sidecar persistence, atomic fsync checkpointing, `If-Range` validation, corruption/truncation safety, and CLI `resume`/`inspect`.
+3. **Phase 3: Work-Stealing + Adaptive Connections** (done) - Dynamic work-stealing, slow-connection takeover, persisted adaptive per-host connection limits, global/per-download speed limiters, and local throttled benchmarks.
+4. **Phase 4: Core + Queue + Scheduler + IPC** (done) - `photon-core` with SQLite migrations, queues, weekly schedules, categories, checksum verification, crash recovery, opt-in cookie persistence, and local Unix-socket IPC.
 5. **Phase 5: Desktop UI** (done) - Tauri 2 + React/TypeScript desktop app (`photon-app`) tuned for Wayland + Hyprland.
-6. **Phase 6: Browser Integration** (done) - Native messaging host (`photon-host`), MV3 extensions for Chrome and Firefox (`extension/`), install/uninstall scripts, and testing guide (`docs/extension-testing.md`).
-7. **Phase 7: Packaging + Polish** - AUR PKGBUILD, systemd user service integration, and release automation.
+6. **Phase 6: Browser Integration** (done) - Native messaging host (`photon-host`), Chrome and Firefox MV3 extensions, install/uninstall scripts, and testing guide.
+7. **Phase 7: Packaging + Release Prep** (done) - Geometric icon and PNG export script, desktop entry and validated AppStream metainfo, Arch PKGBUILD, AppImage/`.deb` bundling, CI and draft release workflows, and release documentation.
+
+### Future (planned, not built)
+
+The following items are **planned, not built** in `0.1.0`:
+
+- **BitTorrent support** (magnet links and `.torrent` files) - planned, not built.
+- **Video downloads via `yt-dlp` integration** - planned, not built.
+- **Site grabber / recursive page crawler** - planned, not built.
+- **FTP / FTPS protocol support** - planned, not built.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [IPC Protocol](docs/ipc.md)
+- [Browser Extension Testing](docs/extension-testing.md)
+- [Contributing](CONTRIBUTING.md)
+- [Security Policy](SECURITY.md)
+- [Changelog](CHANGELOG.md)
 
 ## License
 
