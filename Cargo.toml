@@ -4,6 +4,7 @@ members = [
     "crates/photon-engine",
     "crates/photon-core",
     "crates/photon-cli",
+    "photon-app/src-tauri",
 ]
 
 [workspace.package]

@@ -17,3 +17,8 @@
 
 # Temporary download test files
 *.part
+
+# Frontend / Tauri build artifacts
+photon-app/node_modules
+photon-app/dist
+photon-app/src-tauri/gen
