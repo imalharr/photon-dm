@@ -11,6 +11,8 @@ export const FIREFOX_GECKO_ID = "photon@imalharr.github.io";
 
 export const STORAGE_KEY = "photon_extension_settings_v1";
 
+export const ALT_BYPASS_SESSION_KEY = "photon_alt_click_timestamp";
+
 export const DEFAULT_MIN_SIZE_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 export const ALT_BYPASS_WINDOW_MS = 3000;
