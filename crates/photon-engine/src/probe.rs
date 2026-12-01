@@ -5,7 +5,8 @@ use std::path::{Component, Path, PathBuf};
 
 use percent_encoding::percent_decode_str;
 use reqwest::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
+    LAST_MODIFIED, RANGE,
 };
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::watch;
@@ -36,6 +37,8 @@ pub struct ProbeResult {
     pub last_modified: Option<String>,
     /// Sanitized filename derived from `Content-Disposition`, URL path, or fallback.
     pub filename: String,
+    /// Normalized MIME type from `Content-Type` (without parameters), if present.
+    pub content_type: Option<String>,
 }
 
 /// Probes a URL using `HEAD`, falling back to `GET` with `Range: bytes=0-0` if `HEAD` fails or is blocked.
@@ -131,6 +134,9 @@ async fn probe_with_range_get(
         } else {
             extract_filename(&resp, &final_url)
         };
+        let content_type = head_fallback
+            .and_then(|h| h.content_type.clone())
+            .or_else(|| parse_content_type(&resp));
         drop(resp);
         return Ok(ProbeResult {
             final_url,
@@ -139,6 +145,7 @@ async fn probe_with_range_get(
             etag,
             last_modified,
             filename,
+            content_type,
         });
     }
 
@@ -167,6 +174,7 @@ async fn probe_with_range_get(
     let etag = header_string(&resp, ETAG);
     let last_modified = header_string(&resp, LAST_MODIFIED);
     let filename = extract_filename(&resp, &final_url);
+    let content_type = parse_content_type(&resp);
 
     // Drop the response without draining the body so a 200 OK fallback does not download the whole file.
     drop(resp);
@@ -186,6 +194,7 @@ async fn probe_with_range_get(
         etag,
         last_modified,
         filename,
+        content_type,
     })
 }
 
@@ -203,6 +212,7 @@ fn extract_from_head(resp: Response) -> ProbeResult {
     let etag = header_string(&resp, ETAG);
     let last_modified = header_string(&resp, LAST_MODIFIED);
     let filename = extract_filename(&resp, &final_url);
+    let content_type = parse_content_type(&resp);
 
     ProbeResult {
         final_url,
@@ -211,7 +221,17 @@ fn extract_from_head(resp: Response) -> ProbeResult {
         etag,
         last_modified,
         filename,
+        content_type,
     }
+}
+
+fn parse_content_type(resp: &Response) -> Option<String> {
+    resp.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(';').next())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_content_length(resp: &Response) -> Option<u64> {

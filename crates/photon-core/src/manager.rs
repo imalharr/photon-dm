@@ -1,0 +1,1289 @@
+//! Download manager coordinating SQLite state, queues, scheduler, checksums, and `photon-engine`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use photon_engine::{
+    DownloadConfig, DownloadController, DownloadError, DownloadOptions, DownloadStatus, Downloader,
+    SpeedLimiter, sidecar_path,
+};
+use tokio::sync::{Notify, broadcast, watch};
+use tracing::{debug, info, warn};
+use uuid::Uuid;
+
+use crate::category::classify;
+use crate::checksum::{ChecksumResult, ExpectedChecksum, verify_file_checksum};
+use crate::db::{Database, unix_now_secs};
+use crate::error::CoreError;
+use crate::models::{
+    AddDownloadRequest, CoreEvent, DEFAULT_QUEUE_ID, DownloadFilter, DownloadRecord, DownloadState,
+    PostAction, QueueRecord, QueueUpdate, Settings, SpeedLimitTarget,
+};
+use crate::post_action::{PostActionExecutor, SystemPostActionExecutor};
+use crate::schedule::{Clock, QueueSchedule, SystemClock};
+
+const EVENT_CHANNEL_CAPACITY: usize = 512;
+const DEFAULT_SCHEDULE_TICK: Duration = Duration::from_secs(1);
+
+/// Configuration for creating a [`Manager`].
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    /// Path to the SQLite database file (`photon.db`).
+    pub db_path: PathBuf,
+    /// Base downloads directory used for default per-category folders.
+    pub downloads_dir: PathBuf,
+    /// Optional override for `photon-engine`'s `host_limits.json` path.
+    pub host_limits_path: Option<PathBuf>,
+    /// Minimum segment size passed to `photon-engine` (default: 1 MiB).
+    pub min_segment_size: u64,
+    /// HTTP connect/read timeout passed to `photon-engine`.
+    pub timeout: Duration,
+    /// How frequently the scheduler re-evaluates queue schedule windows.
+    pub schedule_tick: Duration,
+    /// Whether to start the background queue scheduler loop (default: `true`).
+    /// Set to `false` for short-lived embedded CLI commands that only mutate or inspect state.
+    pub start_scheduler: bool,
+}
+
+impl CoreConfig {
+    /// Creates a config rooted inside `data_dir` and `downloads_dir` (handy for tests and embedded mode).
+    #[must_use]
+    pub fn in_dirs(data_dir: impl AsRef<Path>, downloads_dir: impl AsRef<Path>) -> Self {
+        let data_dir = data_dir.as_ref();
+        Self {
+            db_path: data_dir.join("photon.db"),
+            downloads_dir: downloads_dir.as_ref().to_path_buf(),
+            host_limits_path: Some(data_dir.join("host_limits.json")),
+            min_segment_size: photon_engine::DEFAULT_MIN_SEGMENT_SIZE,
+            timeout: photon_engine::DEFAULT_TIMEOUT,
+            schedule_tick: DEFAULT_SCHEDULE_TICK,
+            start_scheduler: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    UserPause,
+    SchedulePause,
+    UserCancel,
+    Shutdown,
+}
+
+struct ActiveTask {
+    queue_id: String,
+    controller: DownloadController,
+    stop_reason: Option<StopReason>,
+}
+
+struct ManagerRuntime {
+    active: HashMap<String, ActiveTask>,
+    queue_limiters: HashMap<String, SpeedLimiter>,
+    /// Ephemeral in-memory cookies keyed by download ID (never logged or written to disk).
+    memory_cookies: HashMap<String, String>,
+    settings: Settings,
+}
+
+impl ManagerRuntime {
+    fn active_count_in_queue(&self, queue_id: &str) -> usize {
+        self.active
+            .values()
+            .filter(|task| task.queue_id == queue_id)
+            .count()
+    }
+}
+
+/// Core download manager shared by the desktop UI, CLI, and IPC server.
+#[derive(Clone)]
+pub struct Manager {
+    inner: Arc<ManagerInner>,
+}
+
+struct ManagerInner {
+    db: Database,
+    downloader: Downloader,
+    clock: Arc<dyn Clock>,
+    post_actions: Arc<dyn PostActionExecutor>,
+    event_tx: broadcast::Sender<CoreEvent>,
+    runtime: Mutex<ManagerRuntime>,
+    wake_notify: Notify,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl std::fmt::Debug for Manager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Manager").finish_non_exhaustive()
+    }
+}
+
+impl Manager {
+    /// Opens SQLite, runs migrations and startup recovery, and starts the background queue scheduler.
+    pub fn new(config: CoreConfig) -> Result<Self, CoreError> {
+        Self::with_dependencies(
+            config,
+            Arc::new(SystemClock),
+            Arc::new(SystemPostActionExecutor),
+        )
+    }
+
+    /// Creates a [`Manager`] with custom [`Clock`] and [`PostActionExecutor`] implementations (for tests).
+    pub fn with_dependencies(
+        config: CoreConfig,
+        clock: Arc<dyn Clock>,
+        post_actions: Arc<dyn PostActionExecutor>,
+    ) -> Result<Self, CoreError> {
+        let db = Database::open(&config.db_path)?;
+        let default_settings = Settings::with_downloads_dir(&config.downloads_dir);
+        let settings = db.load_settings(&default_settings)?;
+
+        let engine_config = DownloadConfig {
+            max_connections: settings
+                .default_max_connections
+                .clamp(1, photon_engine::MAX_CONNECTIONS_LIMIT),
+            min_segment_size: config.min_segment_size,
+            timeout: config.timeout,
+            output_dir: config.downloads_dir.clone(),
+            global_speed_limit: settings.global_speed_limit,
+            host_limits_path: config.host_limits_path.clone(),
+            ..DownloadConfig::default()
+        };
+        let downloader = Downloader::new(engine_config)?;
+
+        let mut queue_limiters = HashMap::new();
+        for q in db.list_queues()? {
+            queue_limiters.insert(q.id.clone(), SpeedLimiter::new(q.speed_limit));
+        }
+
+        let (event_tx, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let inner = Arc::new(ManagerInner {
+            db,
+            downloader,
+            clock,
+            post_actions,
+            event_tx,
+            runtime: Mutex::new(ManagerRuntime {
+                active: HashMap::new(),
+                queue_limiters,
+                memory_cookies: HashMap::new(),
+                settings,
+            }),
+            wake_notify: Notify::new(),
+            shutdown_tx,
+        });
+
+        let manager = Self { inner };
+        manager.run_startup_recovery()?;
+        if config.start_scheduler {
+            manager.spawn_scheduler_loop(config.schedule_tick, shutdown_rx);
+            manager.wake_scheduler();
+        }
+
+        Ok(manager)
+    }
+
+    /// Returns a reference to the backing SQLite [`Database`].
+    #[must_use]
+    pub fn db(&self) -> &Database {
+        &self.inner.db
+    }
+
+    /// Subscribes to live [`CoreEvent`] notifications via a Tokio broadcast channel.
+    #[must_use]
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.inner.event_tx.subscribe()
+    }
+
+    /// Broadcasts a [`CoreEvent::FocusRequested`] event (triggered by single-instance IPC).
+    pub fn emit_focus_requested(&self) {
+        let _ = self.inner.event_tx.send(CoreEvent::FocusRequested);
+    }
+
+    /// Manually wakes the queue scheduler (useful in tests after advancing a [`crate::FakeClock`]).
+    pub fn wake_scheduler(&self) {
+        self.inner.wake_notify.notify_one();
+    }
+
+    /// Adds a new download to SQLite, classifies its category and destination folder, and queues it.
+    pub fn add_download(&self, req: AddDownloadRequest) -> Result<DownloadRecord, CoreError> {
+        let url_trimmed = req.url.trim();
+        let parsed = url::Url::parse(url_trimmed).map_err(|err| {
+            CoreError::InvalidArgument(format!("invalid URL '{url_trimmed}': {err}"))
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(CoreError::InvalidArgument(format!(
+                "unsupported URL scheme '{}'",
+                parsed.scheme()
+            )));
+        }
+
+        let checksum_expected = match req.checksum_expected.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(ExpectedChecksum::parse(raw)?.canonical()),
+            _ => None,
+        };
+
+        let queue_ref = req.queue_id.as_deref().unwrap_or(DEFAULT_QUEUE_ID);
+        let queue = self
+            .inner
+            .db
+            .get_queue(queue_ref)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "queue",
+                id: queue_ref.to_owned(),
+            })?;
+
+        // Separate any Cookie header out of headers so cookies never enter headers_json.
+        let mut clean_headers = Vec::with_capacity(req.headers.len());
+        let mut extracted_cookies: Vec<String> = Vec::new();
+        if let Some(c) = req.cookies.as_deref()
+            && !c.trim().is_empty()
+        {
+            extracted_cookies.push(c.trim().to_owned());
+        }
+        for (name, value) in req.headers {
+            if name.trim().eq_ignore_ascii_case("cookie") {
+                if !value.trim().is_empty() {
+                    extracted_cookies.push(value.trim().to_owned());
+                }
+            } else {
+                clean_headers.push((name, value));
+            }
+        }
+        let cookie_value = if extracted_cookies.is_empty() {
+            None
+        } else {
+            Some(extracted_cookies.join("; "))
+        };
+        let had_cookies = cookie_value.is_some();
+
+        let category = req.category.unwrap_or_else(|| {
+            classify(
+                req.filename_hint.as_deref(),
+                Some(url_trimmed),
+                req.mime_type.as_deref(),
+            )
+        });
+
+        let (dir, keep_cookies) = {
+            let rt = self.lock_runtime();
+            let dir = req.dir.unwrap_or_else(|| {
+                rt.settings
+                    .category_dirs
+                    .get(&category)
+                    .cloned()
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            (dir, rt.settings.keep_cookies_for_resume)
+        };
+
+        let id = Uuid::new_v4().to_string();
+        let position = self.inner.db.next_position_in_queue(&queue.id)?;
+
+        let cookies_ref = if keep_cookies {
+            cookie_value.clone()
+        } else {
+            None
+        };
+
+        let record = DownloadRecord {
+            id: id.clone(),
+            url: url_trimmed.to_owned(),
+            final_url: None,
+            filename: req.filename_hint.filter(|s| !s.trim().is_empty()),
+            dir,
+            size: req.size_hint,
+            bytes_done: 0,
+            status: DownloadState::Queued,
+            error: None,
+            created_at: unix_now_secs(),
+            finished_at: None,
+            queue_id: queue.id,
+            category,
+            referrer: req.referrer.filter(|s| !s.trim().is_empty()),
+            cookies_ref,
+            had_cookies,
+            headers: clean_headers,
+            user_agent: req.user_agent.filter(|s| !s.trim().is_empty()),
+            checksum_expected,
+            checksum_actual: None,
+            priority: req.priority,
+            position,
+            file_missing: false,
+        };
+
+        self.inner.db.insert_download(&record)?;
+
+        if let Some(cookies) = cookie_value {
+            let mut rt = self.lock_runtime();
+            rt.memory_cookies.insert(id, cookies);
+        }
+
+        let _ = self.inner.event_tx.send(CoreEvent::DownloadAdded {
+            download: record.clone(),
+        });
+        self.wake_scheduler();
+        Ok(record)
+    }
+
+    /// Pauses an active or queued download.
+    pub fn pause(&self, id: &str) -> Result<(), CoreError> {
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        let maybe_ctrl = {
+            let mut rt = self.lock_runtime();
+            if let Some(task) = rt.active.get_mut(id) {
+                task.stop_reason = Some(StopReason::UserPause);
+                Some(task.controller.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(ctrl) = maybe_ctrl {
+            ctrl.pause();
+            return Ok(());
+        }
+
+        if dl.status == DownloadState::Queued {
+            self.inner
+                .db
+                .update_download_status(id, DownloadState::Paused, None)?;
+            self.emit_download_updated(id);
+            return Ok(());
+        }
+
+        if dl.status == DownloadState::Paused {
+            return Ok(());
+        }
+
+        Err(CoreError::InvalidState(format!(
+            "cannot pause download in state '{}'",
+            dl.status
+        )))
+    }
+
+    /// Resumes a paused download by placing it back into its queue.
+    ///
+    /// Returns [`CoreError::AuthRequired`] if the download originally used in-memory cookies
+    /// that were not persisted across a restart.
+    pub fn resume(&self, id: &str) -> Result<(), CoreError> {
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        if !matches!(
+            dl.status,
+            DownloadState::Paused | DownloadState::AuthRequired | DownloadState::Failed
+        ) {
+            return Err(CoreError::InvalidState(format!(
+                "cannot resume download in state '{}'",
+                dl.status
+            )));
+        }
+
+        if dl.had_cookies && !self.has_cookies_for(&dl) {
+            let reason = "cookies were kept in memory only and are unavailable after restart; supply fresh cookies to resume";
+            self.inner
+                .db
+                .update_download_status(id, DownloadState::AuthRequired, Some(reason))?;
+            self.emit_download_updated(id);
+            return Err(CoreError::AuthRequired {
+                id: id.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+
+        self.inner
+            .db
+            .update_download_status(id, DownloadState::Queued, None)?;
+        self.emit_download_updated(id);
+        self.wake_scheduler();
+        Ok(())
+    }
+
+    /// Supplies fresh cookies for a download (for example after `AuthRequired`) and optionally persists them
+    /// according to `settings.keep_cookies_for_resume`.
+    pub fn supply_cookies(&self, id: &str, cookies: String) -> Result<(), CoreError> {
+        let _dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+        let trimmed = cookies.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "cookies cannot be empty".to_owned(),
+            ));
+        }
+
+        let keep = {
+            let mut rt = self.lock_runtime();
+            rt.memory_cookies.insert(id.to_owned(), trimmed.clone());
+            rt.settings.keep_cookies_for_resume
+        };
+        let persisted = if keep { Some(trimmed.as_str()) } else { None };
+        self.inner.db.update_download_cookies(id, persisted, true)?;
+        Ok(())
+    }
+
+    /// Cancels an active, queued, or paused download and removes any `.part` / `.part.photon` files.
+    pub fn cancel(&self, id: &str) -> Result<(), CoreError> {
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        let maybe_ctrl = {
+            let mut rt = self.lock_runtime();
+            rt.memory_cookies.remove(id);
+            if let Some(task) = rt.active.get_mut(id) {
+                task.stop_reason = Some(StopReason::UserCancel);
+                Some(task.controller.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(ctrl) = maybe_ctrl {
+            ctrl.cancel();
+            return Ok(());
+        }
+
+        if let Some(name) = &dl.filename {
+            remove_partial_files(&dl.dir, name);
+        }
+
+        self.inner
+            .db
+            .update_download_status(id, DownloadState::Cancelled, None)?;
+        self.emit_download_updated(id);
+        Ok(())
+    }
+
+    /// Removes a download from SQLite, cancelling it if active and optionally deleting files on disk.
+    pub fn remove(&self, id: &str, delete_file: bool) -> Result<(), CoreError> {
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        let maybe_ctrl = {
+            let mut rt = self.lock_runtime();
+            rt.memory_cookies.remove(id);
+            if let Some(task) = rt.active.get_mut(id) {
+                task.stop_reason = Some(StopReason::UserCancel);
+                Some(task.controller.clone())
+            } else {
+                None
+            }
+        };
+        if let Some(ctrl) = maybe_ctrl {
+            ctrl.cancel();
+        }
+
+        if delete_file && let Some(name) = &dl.filename {
+            let final_path = dl.dir.join(name);
+            let _ = std::fs::remove_file(&final_path);
+            remove_partial_files(&dl.dir, name);
+        }
+
+        self.inner.db.delete_download(id)?;
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::DownloadRemoved { id: id.to_owned() });
+        Ok(())
+    }
+
+    /// Retries a failed, cancelled, paused, or checksum-mismatched download.
+    pub fn retry(&self, id: &str) -> Result<(), CoreError> {
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        if dl.status.is_active() {
+            return Err(CoreError::InvalidState(
+                "cannot retry an active download".to_owned(),
+            ));
+        }
+
+        if dl.had_cookies && !self.has_cookies_for(&dl) {
+            let reason = "cookies were kept in memory only and are unavailable after restart; supply fresh cookies to retry";
+            self.inner
+                .db
+                .update_download_status(id, DownloadState::AuthRequired, Some(reason))?;
+            self.emit_download_updated(id);
+            return Err(CoreError::AuthRequired {
+                id: id.to_owned(),
+                reason: reason.to_owned(),
+            });
+        }
+
+        self.inner.db.reset_for_retry(id)?;
+        self.emit_download_updated(id);
+        self.wake_scheduler();
+        Ok(())
+    }
+
+    /// Fetches a single download by ID.
+    pub fn get_download(&self, id: &str) -> Result<Option<DownloadRecord>, CoreError> {
+        self.inner.db.get_download(id)
+    }
+
+    /// Lists downloads matching `filter`.
+    pub fn list(&self, filter: DownloadFilter) -> Result<Vec<DownloadRecord>, CoreError> {
+        self.inner.db.list_downloads(&filter)
+    }
+
+    /// Updates a global, per-queue, or per-download speed cap (`0` = unlimited).
+    pub fn set_speed_limit(
+        &self,
+        target: SpeedLimitTarget,
+        bytes_per_sec: u64,
+    ) -> Result<(), CoreError> {
+        match target {
+            SpeedLimitTarget::Global => {
+                self.inner.downloader.set_global_speed_limit(bytes_per_sec);
+                let updated = {
+                    let mut rt = self.lock_runtime();
+                    rt.settings.global_speed_limit = bytes_per_sec;
+                    rt.settings.clone()
+                };
+                self.inner.db.save_settings(&updated)?;
+                let _ = self
+                    .inner
+                    .event_tx
+                    .send(CoreEvent::SettingsUpdated { settings: updated });
+            }
+            SpeedLimitTarget::Queue(queue_ref) => {
+                let queue = self.inner.db.update_queue(
+                    &queue_ref,
+                    &QueueUpdate {
+                        speed_limit: Some(bytes_per_sec),
+                        ..QueueUpdate::default()
+                    },
+                )?;
+                {
+                    let mut rt = self.lock_runtime();
+                    rt.queue_limiters
+                        .entry(queue.id.clone())
+                        .or_insert_with(|| SpeedLimiter::new(bytes_per_sec))
+                        .set_rate(bytes_per_sec);
+                }
+                let _ = self.inner.event_tx.send(CoreEvent::QueueUpdated { queue });
+            }
+            SpeedLimitTarget::Download(id) => {
+                let rt = self.lock_runtime();
+                if let Some(task) = rt.active.get(&id) {
+                    task.controller.set_speed_limit(bytes_per_sec);
+                } else {
+                    return Err(CoreError::NotFound {
+                        kind: "active download",
+                        id,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Moves a download into a different queue (resolved by queue ID or name).
+    pub fn move_to_queue(&self, download_id: &str, queue_ref: &str) -> Result<(), CoreError> {
+        let queue = self
+            .inner
+            .db
+            .get_queue(queue_ref)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "queue",
+                id: queue_ref.to_owned(),
+            })?;
+        self.inner
+            .db
+            .move_download_to_queue(download_id, &queue.id)?;
+        self.emit_download_updated(download_id);
+        self.wake_scheduler();
+        Ok(())
+    }
+
+    /// Sets manual ordering positions for downloads inside `queue_ref`.
+    pub fn reorder(&self, queue_ref: &str, ordered_ids: &[String]) -> Result<(), CoreError> {
+        let queue = self
+            .inner
+            .db
+            .get_queue(queue_ref)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "queue",
+                id: queue_ref.to_owned(),
+            })?;
+        self.inner.db.reorder_queue(&queue.id, ordered_ids)?;
+        self.wake_scheduler();
+        Ok(())
+    }
+
+    /// Updates a download's scheduling priority (higher runs first).
+    pub fn set_priority(&self, download_id: &str, priority: i32) -> Result<(), CoreError> {
+        self.inner.db.set_download_priority(download_id, priority)?;
+        self.emit_download_updated(download_id);
+        self.wake_scheduler();
+        Ok(())
+    }
+
+    // ---- Queue & Schedule APIs ----
+
+    /// Creates a new download queue.
+    pub fn create_queue(
+        &self,
+        name: impl Into<String>,
+        max_concurrent: usize,
+        speed_limit: u64,
+        post_action: PostAction,
+    ) -> Result<QueueRecord, CoreError> {
+        let name = name.into();
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "queue name cannot be empty".to_owned(),
+            ));
+        }
+        if max_concurrent == 0 {
+            return Err(CoreError::InvalidArgument(
+                "max_concurrent must be at least 1".to_owned(),
+            ));
+        }
+        let record = QueueRecord {
+            id: Uuid::new_v4().to_string(),
+            name: trimmed.to_owned(),
+            max_concurrent,
+            speed_limit,
+            post_action,
+            is_default: false,
+            created_at: unix_now_secs(),
+            schedule: None,
+        };
+        self.inner.db.insert_queue(&record)?;
+        {
+            let mut rt = self.lock_runtime();
+            rt.queue_limiters
+                .insert(record.id.clone(), SpeedLimiter::new(speed_limit));
+        }
+        let _ = self.inner.event_tx.send(CoreEvent::QueueUpdated {
+            queue: record.clone(),
+        });
+        Ok(record)
+    }
+
+    /// Updates an existing queue's settings.
+    pub fn update_queue(
+        &self,
+        id_or_name: &str,
+        update: QueueUpdate,
+    ) -> Result<QueueRecord, CoreError> {
+        let queue = self.inner.db.update_queue(id_or_name, &update)?;
+        {
+            let mut rt = self.lock_runtime();
+            rt.queue_limiters
+                .entry(queue.id.clone())
+                .or_insert_with(|| SpeedLimiter::new(queue.speed_limit))
+                .set_rate(queue.speed_limit);
+        }
+        let _ = self.inner.event_tx.send(CoreEvent::QueueUpdated {
+            queue: queue.clone(),
+        });
+        self.wake_scheduler();
+        Ok(queue)
+    }
+
+    /// Deletes a non-default queue and moves its downloads to the default queue.
+    pub fn delete_queue(&self, id_or_name: &str) -> Result<(), CoreError> {
+        let queue = self
+            .inner
+            .db
+            .get_queue(id_or_name)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "queue",
+                id: id_or_name.to_owned(),
+            })?;
+        self.inner.db.delete_queue(&queue.id)?;
+        {
+            let mut rt = self.lock_runtime();
+            rt.queue_limiters.remove(&queue.id);
+        }
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::QueueRemoved { id: queue.id });
+        self.wake_scheduler();
+        Ok(())
+    }
+
+    /// Lists all queues with their schedules.
+    pub fn list_queues(&self) -> Result<Vec<QueueRecord>, CoreError> {
+        self.inner.db.list_queues()
+    }
+
+    /// Fetches a single queue by ID or name.
+    pub fn get_queue(&self, id_or_name: &str) -> Result<Option<QueueRecord>, CoreError> {
+        self.inner.db.get_queue(id_or_name)
+    }
+
+    /// Sets or updates the weekly schedule for a queue.
+    pub fn set_queue_schedule(
+        &self,
+        queue_ref: &str,
+        enabled: bool,
+        days_mask: u8,
+        start_minute: u16,
+        stop_minute: u16,
+    ) -> Result<QueueRecord, CoreError> {
+        let queue = self
+            .inner
+            .db
+            .get_queue(queue_ref)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "queue",
+                id: queue_ref.to_owned(),
+            })?;
+
+        let sched = QueueSchedule {
+            id: queue
+                .schedule
+                .as_ref()
+                .map_or_else(|| Uuid::new_v4().to_string(), |s| s.id.clone()),
+            queue_id: queue.id.clone(),
+            enabled,
+            days_mask,
+            start_minute,
+            stop_minute,
+        };
+        self.inner.db.upsert_schedule(&sched)?;
+
+        let updated = self
+            .inner
+            .db
+            .get_queue(&queue.id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "queue",
+                id: queue.id,
+            })?;
+        let _ = self.inner.event_tx.send(CoreEvent::QueueUpdated {
+            queue: updated.clone(),
+        });
+        self.wake_scheduler();
+        Ok(updated)
+    }
+
+    /// Removes the schedule from a queue.
+    pub fn clear_queue_schedule(&self, queue_ref: &str) -> Result<QueueRecord, CoreError> {
+        let queue = self
+            .inner
+            .db
+            .get_queue(queue_ref)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "queue",
+                id: queue_ref.to_owned(),
+            })?;
+        self.inner.db.delete_schedule(&queue.id)?;
+        let updated = self
+            .inner
+            .db
+            .get_queue(&queue.id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "queue",
+                id: queue.id,
+            })?;
+        let _ = self.inner.event_tx.send(CoreEvent::QueueUpdated {
+            queue: updated.clone(),
+        });
+        self.wake_scheduler();
+        Ok(updated)
+    }
+
+    // ---- Settings ----
+
+    /// Returns a snapshot of the current settings.
+    #[must_use]
+    pub fn settings(&self) -> Settings {
+        self.lock_runtime().settings.clone()
+    }
+
+    /// Persists and applies updated settings.
+    pub fn update_settings(&self, mut settings: Settings) -> Result<Settings, CoreError> {
+        settings.default_max_connections = settings
+            .default_max_connections
+            .clamp(1, photon_engine::MAX_CONNECTIONS_LIMIT);
+        self.inner
+            .downloader
+            .set_global_speed_limit(settings.global_speed_limit);
+        self.inner.db.save_settings(&settings)?;
+        {
+            let mut rt = self.lock_runtime();
+            rt.settings = settings.clone();
+        }
+        let _ = self.inner.event_tx.send(CoreEvent::SettingsUpdated {
+            settings: settings.clone(),
+        });
+        Ok(settings)
+    }
+
+    /// Stops the background scheduler and pauses all active downloads cleanly.
+    pub fn shutdown(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+        self.inner.wake_notify.notify_waiters();
+
+        let controllers: Vec<DownloadController> = {
+            let mut rt = self.lock_runtime();
+            rt.active
+                .values_mut()
+                .map(|task| {
+                    task.stop_reason = Some(StopReason::Shutdown);
+                    task.controller.clone()
+                })
+                .collect()
+        };
+        for ctrl in controllers {
+            ctrl.pause();
+        }
+    }
+
+    // ---- Internal lifecycle & scheduling ----
+
+    fn run_startup_recovery(&self) -> Result<(), CoreError> {
+        let auto_resume = self.lock_runtime().settings.auto_resume_on_startup;
+        let all = self.inner.db.list_downloads(&DownloadFilter::default())?;
+
+        for dl in all {
+            if dl.status.is_active() {
+                if auto_resume {
+                    if dl.had_cookies && dl.cookies_ref.is_none() {
+                        self.inner.db.update_download_status(
+                            &dl.id,
+                            DownloadState::AuthRequired,
+                            Some("cookies were not persisted; supply fresh cookies to resume"),
+                        )?;
+                    } else {
+                        self.inner.db.update_download_status(
+                            &dl.id,
+                            DownloadState::Queued,
+                            None,
+                        )?;
+                    }
+                } else {
+                    self.inner
+                        .db
+                        .update_download_status(&dl.id, DownloadState::Paused, None)?;
+                }
+            } else if dl.status.is_finished()
+                && let Some(name) = &dl.filename
+            {
+                let exists = dl.dir.join(name).exists();
+                let missing = !exists;
+                if dl.file_missing != missing {
+                    self.inner.db.set_file_missing(&dl.id, missing)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn spawn_scheduler_loop(&self, tick: Duration, mut shutdown_rx: watch::Receiver<bool>) {
+        let manager = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                if let Err(err) = manager.scheduler_tick() {
+                    warn!(%err, "scheduler tick error");
+                }
+
+                tokio::select! {
+                    () = manager.inner.wake_notify.notified() => {}
+                    () = tokio::time::sleep(tick) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+            debug!("queue scheduler loop exited");
+        });
+    }
+
+    fn scheduler_tick(&self) -> Result<(), CoreError> {
+        let now = self.inner.clock.now();
+        let queues = self.inner.db.list_queues()?;
+
+        for queue in queues {
+            let window_open = queue
+                .schedule
+                .as_ref()
+                .is_none_or(|sched| sched.is_active_at(now));
+
+            if !window_open {
+                // Pause any active downloads in this queue so they resume when the window re-opens.
+                let to_pause: Vec<DownloadController> = {
+                    let mut rt = self.lock_runtime();
+                    rt.active
+                        .values_mut()
+                        .filter(|task| task.queue_id == queue.id && task.stop_reason.is_none())
+                        .map(|task| {
+                            task.stop_reason = Some(StopReason::SchedulePause);
+                            task.controller.clone()
+                        })
+                        .collect()
+                };
+                for ctrl in to_pause {
+                    ctrl.pause();
+                }
+                continue;
+            }
+
+            let active_count = self.lock_runtime().active_count_in_queue(&queue.id);
+            let available = queue.max_concurrent.saturating_sub(active_count);
+            if available == 0 {
+                continue;
+            }
+
+            let candidates = self.inner.db.next_queued_in_queue(&queue.id, available)?;
+            for dl in candidates {
+                self.start_queued_download(dl, &queue)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    fn start_queued_download(
+        &self,
+        dl: DownloadRecord,
+        queue: &QueueRecord,
+    ) -> Result<(), CoreError> {
+        // Resolve cookies (in-memory first, then persisted DB cookies_ref if enabled).
+        let cookies = self.resolve_cookies(&dl);
+        if dl.had_cookies && cookies.is_none() {
+            let reason = "cookies were kept in memory only and lost after restart; supply fresh cookies to resume";
+            self.inner.db.update_download_status(
+                &dl.id,
+                DownloadState::AuthRequired,
+                Some(reason),
+            )?;
+            self.emit_download_updated(&dl.id);
+            return Ok(());
+        }
+
+        let (queue_limiter, max_connections) = {
+            let mut rt = self.lock_runtime();
+            let ql = rt
+                .queue_limiters
+                .entry(queue.id.clone())
+                .or_insert_with(|| SpeedLimiter::new(queue.speed_limit))
+                .clone();
+            (ql, rt.settings.default_max_connections)
+        };
+
+        let mut extra_headers = dl.headers.clone();
+        if let Some(ref referrer) = dl.referrer {
+            let has_ref = extra_headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("referer"));
+            if !has_ref {
+                extra_headers.push(("Referer".to_owned(), referrer.clone()));
+            }
+        }
+
+        let mut ephemeral_headers = Vec::new();
+        if let Some(cookie_val) = cookies {
+            ephemeral_headers.push(("Cookie".to_owned(), cookie_val));
+        }
+
+        let opts = DownloadOptions {
+            output_dir: Some(dl.dir.clone()),
+            filename_override: dl.filename.clone(),
+            extra_headers,
+            ephemeral_headers,
+            user_agent: dl.user_agent.clone(),
+            speed_limit: None,
+            queue_limiter: Some(queue_limiter),
+            max_connections: Some(max_connections),
+        };
+
+        let maybe_part = dl
+            .filename
+            .as_deref()
+            .map(|name| dl.dir.join(format!("{name}.part")))
+            .filter(|part| part.exists() && sidecar_path(part).exists());
+
+        self.inner
+            .db
+            .update_download_status(&dl.id, DownloadState::Probing, None)?;
+
+        let handle = if let Some(part_path) = maybe_part {
+            info!(id = %dl.id, part = %part_path.display(), "resuming download from .part sidecar");
+            self.inner.downloader.resume_with_options(part_path, opts)
+        } else {
+            info!(id = %dl.id, url = %dl.url, queue = %queue.name, "starting queued download");
+            self.inner
+                .downloader
+                .start_with_options(dl.url.clone(), opts)
+        };
+
+        let controller = handle.controller();
+        let mut progress_rx = handle.progress();
+
+        {
+            let mut rt = self.lock_runtime();
+            rt.active.insert(
+                dl.id.clone(),
+                ActiveTask {
+                    queue_id: queue.id.clone(),
+                    controller,
+                    stop_reason: None,
+                },
+            );
+        }
+        self.emit_download_updated(&dl.id);
+
+        let manager = self.clone();
+        let dl_id = dl.id.clone();
+        let dl_url = dl.url.clone();
+        let queue_id = queue.id.clone();
+        let checksum_expected = dl.checksum_expected.clone();
+
+        tokio::spawn(async move {
+            let progress_manager = manager.clone();
+            let progress_id = dl_id.clone();
+            let progress_url = dl_url.clone();
+            let progress_task = tokio::spawn(async move {
+                while progress_rx.changed().await.is_ok() {
+                    let ev = progress_rx.borrow_and_update().clone();
+                    let state = match ev.status {
+                        DownloadStatus::Probing => DownloadState::Probing,
+                        DownloadStatus::Downloading | DownloadStatus::Restarted => {
+                            DownloadState::Downloading
+                        }
+                        DownloadStatus::Completed => DownloadState::Completed,
+                        DownloadStatus::Paused => DownloadState::Paused,
+                        DownloadStatus::Cancelled => DownloadState::Cancelled,
+                        DownloadStatus::Failed => DownloadState::Failed,
+                    };
+
+                    if state.is_active() {
+                        let detected_cat = if ev.filename.is_some() || ev.content_type.is_some() {
+                            Some(classify(
+                                ev.filename.as_deref(),
+                                Some(&progress_url),
+                                ev.content_type.as_deref(),
+                            ))
+                        } else {
+                            None
+                        };
+                        let _ = progress_manager.inner.db.update_download_progress(
+                            &progress_id,
+                            ev.final_url.as_deref(),
+                            ev.filename.as_deref(),
+                            ev.total,
+                            ev.bytes_done,
+                            state,
+                            detected_cat,
+                        );
+                    }
+
+                    let _ = progress_manager
+                        .inner
+                        .event_tx
+                        .send(CoreEvent::DownloadProgress {
+                            id: progress_id.clone(),
+                            bytes_done: ev.bytes_done,
+                            total: ev.total,
+                            speed_bps: ev.speed_bps,
+                            active_connections: ev.active_connections(),
+                            status: state,
+                        });
+                }
+            });
+
+            let result = handle.await_finish().await;
+            progress_task.abort();
+
+            let stop_reason = {
+                let mut rt = manager.lock_runtime();
+                rt.active.remove(&dl_id).and_then(|t| t.stop_reason)
+            };
+
+            match result {
+                Ok(final_path) => {
+                    let final_name = final_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned());
+                    let file_size = tokio::fs::metadata(&final_path).await.ok().map(|m| m.len());
+
+                    let (final_state, checksum_actual, error_msg) =
+                        if let Some(expected) = checksum_expected.as_deref() {
+                            match verify_file_checksum(&final_path, expected).await {
+                                Ok(ChecksumResult::Matched { actual }) => {
+                                    (DownloadState::Verified, Some(actual), None)
+                                }
+                                Ok(ChecksumResult::Mismatch { expected, actual }) => (
+                                    DownloadState::ChecksumMismatch,
+                                    Some(actual.clone()),
+                                    Some(format!(
+                                        "checksum mismatch: expected {expected}, got {actual}"
+                                    )),
+                                ),
+                                Err(err) => (
+                                    DownloadState::Failed,
+                                    None,
+                                    Some(format!("checksum verification failed: {err}")),
+                                ),
+                            }
+                        } else {
+                            (DownloadState::Completed, None, None)
+                        };
+
+                    let bytes_done = file_size.unwrap_or(0);
+                    let _ = manager.inner.db.mark_download_finished(
+                        &dl_id,
+                        final_state,
+                        unix_now_secs(),
+                        None,
+                        final_name.as_deref(),
+                        file_size,
+                        bytes_done,
+                        checksum_actual.as_deref(),
+                        error_msg.as_deref(),
+                    );
+                    {
+                        let mut rt = manager.lock_runtime();
+                        rt.memory_cookies.remove(&dl_id);
+                    }
+                    manager.emit_download_updated(&dl_id);
+                    manager.check_queue_completed(&queue_id);
+                }
+                Err(DownloadError::Paused) => {
+                    let next_state = match stop_reason {
+                        Some(StopReason::SchedulePause) => DownloadState::Queued,
+                        Some(StopReason::Shutdown) => DownloadState::Downloading,
+                        _ => DownloadState::Paused,
+                    };
+                    let _ = manager
+                        .inner
+                        .db
+                        .update_download_status(&dl_id, next_state, None);
+                    manager.emit_download_updated(&dl_id);
+                }
+                Err(DownloadError::Cancelled) => {
+                    let _ = manager.inner.db.update_download_status(
+                        &dl_id,
+                        DownloadState::Cancelled,
+                        None,
+                    );
+                    {
+                        let mut rt = manager.lock_runtime();
+                        rt.memory_cookies.remove(&dl_id);
+                    }
+                    manager.emit_download_updated(&dl_id);
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    warn!(id = %dl_id, error = %msg, "download failed");
+                    let _ = manager.inner.db.update_download_status(
+                        &dl_id,
+                        DownloadState::Failed,
+                        Some(&msg),
+                    );
+                    manager.emit_download_updated(&dl_id);
+                }
+            }
+
+            manager.wake_scheduler();
+        });
+
+        Ok(())
+    }
+
+    fn check_queue_completed(&self, queue_id: &str) {
+        let active_left = self.lock_runtime().active_count_in_queue(queue_id);
+        if active_left > 0 {
+            return;
+        }
+        let queued_left = self.inner.db.count_queued_in_queue(queue_id).unwrap_or(1);
+        if queued_left > 0 {
+            return;
+        }
+        let Ok(Some(queue)) = self.inner.db.get_queue(queue_id) else {
+            return;
+        };
+        let settings = self.settings();
+        let _ = self.inner.event_tx.send(CoreEvent::QueueCompleted {
+            queue_id: queue.id.clone(),
+            action: queue.post_action.clone(),
+        });
+        self.inner
+            .post_actions
+            .execute(&queue.name, &queue.post_action, &settings);
+    }
+
+    fn resolve_cookies(&self, dl: &DownloadRecord) -> Option<String> {
+        let rt = self.lock_runtime();
+        rt.memory_cookies
+            .get(&dl.id)
+            .cloned()
+            .or_else(|| dl.cookies_ref.clone())
+    }
+
+    fn has_cookies_for(&self, dl: &DownloadRecord) -> bool {
+        self.resolve_cookies(dl).is_some()
+    }
+
+    fn emit_download_updated(&self, id: &str) {
+        if let Ok(Some(download)) = self.inner.db.get_download(id) {
+            let _ = self
+                .inner
+                .event_tx
+                .send(CoreEvent::DownloadUpdated { download });
+        }
+    }
+
+    fn lock_runtime(&self) -> std::sync::MutexGuard<'_, ManagerRuntime> {
+        self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+fn remove_partial_files(dir: &Path, filename: &str) {
+    let part = dir.join(format!("{filename}.part"));
+    let sidecar = sidecar_path(&part);
+    let _ = std::fs::remove_file(&part);
+    let _ = std::fs::remove_file(&sidecar);
+}

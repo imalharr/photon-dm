@@ -82,6 +82,10 @@ pub struct ProgressEvent {
     pub status: DownloadStatus,
     /// Resolved output filename, once probing completes.
     pub filename: Option<String>,
+    /// Final URL after HTTP redirects, once probing completes.
+    pub final_url: Option<String>,
+    /// Normalized `Content-Type` MIME type reported by the server, if any.
+    pub content_type: Option<String>,
     /// Reason the download was restarted from scratch, if a resume attempt was discarded.
     pub restarted_reason: Option<String>,
 }
@@ -97,6 +101,8 @@ impl ProgressEvent {
             segments: Vec::new(),
             status: DownloadStatus::Probing,
             filename: None,
+            final_url: None,
+            content_type: None,
             restarted_reason: None,
         }
     }
@@ -115,6 +121,8 @@ struct TrackerInner {
     bytes_done: u64,
     total: Option<u64>,
     filename: Option<String>,
+    final_url: Option<String>,
+    content_type: Option<String>,
     restarted_reason: Option<String>,
     status: DownloadStatus,
     segments: Vec<SegmentProgress>,
@@ -141,6 +149,8 @@ impl ProgressTracker {
             bytes_done: 0,
             total: None,
             filename: None,
+            final_url: None,
+            content_type: None,
             restarted_reason: None,
             status: DownloadStatus::Probing,
             segments: Vec::new(),
@@ -155,6 +165,13 @@ impl ProgressTracker {
             },
             rx,
         )
+    }
+
+    /// Records probe metadata (`final_url` and `content_type`) discovered before transfer starts.
+    pub fn set_probe_meta(&self, final_url: String, content_type: Option<String>) {
+        let mut guard = self.lock_inner();
+        guard.final_url = Some(final_url);
+        guard.content_type = content_type;
     }
 
     /// Initializes the segment table and metadata once probing and planning complete.
@@ -376,6 +393,8 @@ fn snapshot(guard: &TrackerInner) -> ProgressEvent {
         segments: guard.segments.clone(),
         status: guard.status,
         filename: guard.filename.clone(),
+        final_url: guard.final_url.clone(),
+        content_type: guard.content_type.clone(),
         restarted_reason: guard.restarted_reason.clone(),
     }
 }

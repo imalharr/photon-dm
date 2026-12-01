@@ -125,6 +125,61 @@ impl Default for DownloadConfig {
     }
 }
 
+/// Optional per-download overrides passed to [`Downloader::start_with_options`] or
+/// [`Downloader::resume_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct DownloadOptions {
+    /// Override output directory for this download.
+    pub output_dir: Option<PathBuf>,
+    /// Optional filename override (sanitized before use).
+    pub filename_override: Option<String>,
+    /// Additional HTTP headers persisted in `.part.photon` sidecars.
+    pub extra_headers: Vec<(String, String)>,
+    /// Request-only HTTP headers (such as `Cookie`) that are never written to `.part.photon`
+    /// sidecars and never logged.
+    pub ephemeral_headers: Vec<(String, String)>,
+    /// Override `User-Agent` header for this download.
+    pub user_agent: Option<String>,
+    /// Override per-download speed limit in bytes per second (`0` = unlimited).
+    pub speed_limit: Option<u64>,
+    /// Optional shared per-queue [`SpeedLimiter`].
+    pub queue_limiter: Option<SpeedLimiter>,
+    /// Override max concurrent connections for this download (clamped to `1..=32`).
+    pub max_connections: Option<usize>,
+}
+
+fn build_http_client(
+    user_agent: &str,
+    timeout: Duration,
+    extra_headers: &[(String, String)],
+    ephemeral_headers: &[(String, String)],
+) -> Result<Client, DownloadError> {
+    let mut default_headers = HeaderMap::new();
+    for (name, value) in extra_headers.iter().chain(ephemeral_headers.iter()) {
+        let header_name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|err| {
+            DownloadError::InvalidHeader {
+                name: name.clone(),
+                reason: err.to_string(),
+            }
+        })?;
+        let header_value =
+            HeaderValue::from_str(value.trim()).map_err(|err| DownloadError::InvalidHeader {
+                name: name.clone(),
+                reason: err.to_string(),
+            })?;
+        default_headers.append(header_name, header_value);
+    }
+
+    Client::builder()
+        .user_agent(user_agent)
+        .default_headers(default_headers)
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::limited(10))
+        .build()
+        .map_err(DownloadError::from)
+}
+
 /// Reusable HTTP(S) download engine configured with a shared connection pool,
 /// global speed limiter, and persistent per-host connection limit store.
 #[derive(Clone, Debug)]
@@ -160,30 +215,12 @@ impl Downloader {
             ));
         }
 
-        let mut default_headers = HeaderMap::new();
-        for (name, value) in &config.extra_headers {
-            let header_name = HeaderName::from_bytes(name.trim().as_bytes()).map_err(|err| {
-                DownloadError::InvalidHeader {
-                    name: name.clone(),
-                    reason: err.to_string(),
-                }
-            })?;
-            let header_value = HeaderValue::from_str(value.trim()).map_err(|err| {
-                DownloadError::InvalidHeader {
-                    name: name.clone(),
-                    reason: err.to_string(),
-                }
-            })?;
-            default_headers.append(header_name, header_value);
-        }
-
-        let client = Client::builder()
-            .user_agent(&config.user_agent)
-            .default_headers(default_headers)
-            .connect_timeout(config.timeout)
-            .read_timeout(config.timeout)
-            .redirect(reqwest::redirect::Policy::limited(10))
-            .build()?;
+        let client = build_http_client(
+            &config.user_agent,
+            config.timeout,
+            &config.extra_headers,
+            &[],
+        )?;
 
         let global_limiter = SpeedLimiter::new(config.global_speed_limit);
         let host_limits = HostLimitStore::open(config.host_limits_path.clone());
@@ -236,21 +273,77 @@ impl Downloader {
     /// automatically resumes from the last safely checkpointed offsets.
     #[must_use]
     pub fn start(&self, url: impl Into<String>) -> DownloadHandle {
+        self.start_with_options(url, DownloadOptions::default())
+    }
+
+    /// Starts downloading `url` with per-download overrides (output dir, filename override,
+    /// request headers, ephemeral cookie headers, and per-queue speed limiter).
+    #[must_use]
+    pub fn start_with_options(
+        &self,
+        url: impl Into<String>,
+        options: DownloadOptions,
+    ) -> DownloadHandle {
         let raw_url = url.into();
         let (tracker, progress_rx) = ProgressTracker::new();
         let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
-        let download_limiter = SpeedLimiter::new(self.config.speed_limit);
-        let limiter = CompositeLimiter::new(download_limiter.clone(), self.global_limiter.clone());
 
-        let client = self.client.clone();
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        if let Some(dir) = options.output_dir {
+            config.output_dir = dir;
+        }
+        if let Some(ua) = options.user_agent
+            && !ua.trim().is_empty()
+        {
+            config.user_agent = ua;
+        }
+        if !options.extra_headers.is_empty() {
+            config.extra_headers.extend(options.extra_headers);
+        }
+        if let Some(limit) = options.speed_limit {
+            config.speed_limit = limit;
+        }
+        if let Some(conns) = options.max_connections {
+            config.max_connections = conns.clamp(1, MAX_CONNECTIONS_LIMIT);
+        }
+
+        let download_limiter = SpeedLimiter::new(config.speed_limit);
+        let limiter = CompositeLimiter::with_queue(
+            download_limiter.clone(),
+            options.queue_limiter,
+            self.global_limiter.clone(),
+        );
+
+        let needs_custom_client = config.user_agent != self.config.user_agent
+            || config.extra_headers.len() != self.config.extra_headers.len()
+            || !options.ephemeral_headers.is_empty();
+        let client_res = if needs_custom_client {
+            build_http_client(
+                &config.user_agent,
+                config.timeout,
+                &config.extra_headers,
+                &options.ephemeral_headers,
+            )
+        } else {
+            Ok(self.client.clone())
+        };
+
         let host_limits = self.host_limits.clone();
+        let filename_override = options.filename_override;
 
         let join_handle = tokio::spawn(async move {
+            let client = match client_res {
+                Ok(c) => c,
+                Err(err) => {
+                    tracker.finish_status(DownloadStatus::Failed);
+                    return Err(err);
+                }
+            };
             run_download(
                 client,
                 config,
                 raw_url,
+                filename_override,
                 tracker,
                 host_limits,
                 limiter,
@@ -272,17 +365,71 @@ impl Downloader {
     /// Resumes an interrupted download from its `.part` file and `.part.photon` sidecar.
     #[must_use]
     pub fn resume(&self, part_file: impl AsRef<Path>) -> DownloadHandle {
+        self.resume_with_options(part_file, DownloadOptions::default())
+    }
+
+    /// Resumes an interrupted download from its `.part` file with per-download overrides
+    /// (headers, ephemeral cookie headers, and per-queue speed limiter).
+    #[must_use]
+    pub fn resume_with_options(
+        &self,
+        part_file: impl AsRef<Path>,
+        options: DownloadOptions,
+    ) -> DownloadHandle {
         let part_file = part_file.as_ref().to_path_buf();
         let (tracker, progress_rx) = ProgressTracker::new();
         let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
-        let download_limiter = SpeedLimiter::new(self.config.speed_limit);
-        let limiter = CompositeLimiter::new(download_limiter.clone(), self.global_limiter.clone());
 
-        let client = self.client.clone();
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        if let Some(dir) = options.output_dir {
+            config.output_dir = dir;
+        }
+        if let Some(ua) = options.user_agent
+            && !ua.trim().is_empty()
+        {
+            config.user_agent = ua;
+        }
+        if !options.extra_headers.is_empty() {
+            config.extra_headers.extend(options.extra_headers);
+        }
+        if let Some(limit) = options.speed_limit {
+            config.speed_limit = limit;
+        }
+        if let Some(conns) = options.max_connections {
+            config.max_connections = conns.clamp(1, MAX_CONNECTIONS_LIMIT);
+        }
+
+        let download_limiter = SpeedLimiter::new(config.speed_limit);
+        let limiter = CompositeLimiter::with_queue(
+            download_limiter.clone(),
+            options.queue_limiter,
+            self.global_limiter.clone(),
+        );
+
+        let needs_custom_client = config.user_agent != self.config.user_agent
+            || config.extra_headers.len() != self.config.extra_headers.len()
+            || !options.ephemeral_headers.is_empty();
+        let client_res = if needs_custom_client {
+            build_http_client(
+                &config.user_agent,
+                config.timeout,
+                &config.extra_headers,
+                &options.ephemeral_headers,
+            )
+        } else {
+            Ok(self.client.clone())
+        };
+
         let host_limits = self.host_limits.clone();
 
         let join_handle = tokio::spawn(async move {
+            let client = match client_res {
+                Ok(c) => c,
+                Err(err) => {
+                    tracker.finish_status(DownloadStatus::Failed);
+                    return Err(err);
+                }
+            };
             run_resume(
                 client,
                 config,
@@ -416,6 +563,7 @@ async fn run_download(
     client: Client,
     config: DownloadConfig,
     raw_url: String,
+    filename_override: Option<String>,
     tracker: ProgressTracker,
     host_limits: HostLimitStore,
     limiter: CompositeLimiter,
@@ -429,13 +577,21 @@ async fn run_download(
         }
     };
 
-    let probe = match probe_url(&client, &parsed_url, &mut ctrl_rx).await {
+    let mut probe = match probe_url(&client, &parsed_url, &mut ctrl_rx).await {
         Ok(probe) => probe,
         Err(err) => {
             finish_tracker_for_error(&tracker, &err);
             return Err(err);
         }
     };
+
+    if let Some(override_name) = filename_override
+        && !override_name.trim().is_empty()
+    {
+        probe.filename = sanitize_filename(&override_name);
+    }
+
+    tracker.set_probe_meta(probe.final_url.to_string(), probe.content_type.clone());
 
     if let Some(err) = check_control_error(&ctrl_rx) {
         finish_tracker_for_error(&tracker, &err);
@@ -582,6 +738,8 @@ async fn run_resume(
             return Err(err);
         }
     };
+
+    tracker.set_probe_meta(probe.final_url.to_string(), probe.content_type.clone());
 
     if let Some(err) = check_control_error(&ctrl_rx) {
         finish_tracker_for_error(&tracker, &err);

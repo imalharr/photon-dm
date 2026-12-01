@@ -259,17 +259,26 @@ enum AcquireAction {
     },
 }
 
-/// Pairs a per-download limiter with a shared global limiter.
+/// Pairs a per-download limiter with an optional per-queue limiter and a shared global limiter.
 #[derive(Clone, Debug)]
 pub(crate) struct CompositeLimiter {
     download: SpeedLimiter,
+    queue: Option<SpeedLimiter>,
     global: SpeedLimiter,
 }
 
 impl CompositeLimiter {
     #[must_use]
-    pub(crate) fn new(download: SpeedLimiter, global: SpeedLimiter) -> Self {
-        Self { download, global }
+    pub(crate) fn with_queue(
+        download: SpeedLimiter,
+        queue: Option<SpeedLimiter>,
+        global: SpeedLimiter,
+    ) -> Self {
+        Self {
+            download,
+            queue,
+            global,
+        }
     }
 
     pub(crate) async fn acquire(
@@ -278,6 +287,9 @@ impl CompositeLimiter {
         ctrl_rx: &mut watch::Receiver<ControlSignal>,
     ) -> Result<(), DownloadError> {
         self.download.acquire(bytes, ctrl_rx).await?;
+        if let Some(queue) = &self.queue {
+            queue.acquire(bytes, ctrl_rx).await?;
+        }
         self.global.acquire(bytes, ctrl_rx).await?;
         Ok(())
     }

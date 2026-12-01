@@ -2,14 +2,15 @@
 
 Photon is an open-source, MIT-licensed download manager for Linux, built in Rust and targeting CachyOS / Arch on Wayland + Hyprland.
 
-Current status: **Phase 3: work-stealing + adaptive connections**
+Current status: **Phase 4: core (SQLite state, queues, scheduler, checksums, IPC)**
 
 ## Architecture
 
 This repository is a Cargo workspace:
 
-- `crates/photon-engine`: pure Rust download engine library (Tokio + reqwest with rustls). Handles probing, range splitting, dynamic work-stealing, slow-connection handling, adaptive per-host connection limits (`host_limits.json`), global and per-download token-bucket speed limits, preallocated positional writes, per-segment retries, crash-safe `.part.photon` sidecar checkpointing, `If-Range` resume validation, progress reporting, and pause/cancel control.
-- `crates/photon-cli`: command-line frontend for running, resuming, inspecting downloads, and managing learned host limits.
+- `crates/photon-engine`: pure Rust download engine library (Tokio + reqwest with rustls). Handles probing, range splitting, dynamic work-stealing, slow-connection handling, adaptive per-host connection limits (`host_limits.json`), global/queue/per-download token-bucket speed limits, preallocated positional writes, per-segment retries, crash-safe `.part.photon` sidecar checkpointing, `If-Range` resume validation, progress reporting, and pause/cancel control.
+- `crates/photon-core`: core state and orchestration library. Manages SQLite persistence (`~/.local/share/photon/photon.db`) with versioned migrations, queues with concurrency limits and speed caps, weekly per-queue schedules, post-completion actions, category routing by file extension and MIME type, SHA-256/SHA-1/MD5 checksum verification, startup crash recovery, opt-in cookie persistence, and a local Unix-socket JSON-lines IPC server (see [docs/ipc.md](docs/ipc.md)).
+- `crates/photon-cli`: command-line frontend for running, resuming, and inspecting downloads, managing learned host limits, and testing `photon-core` queues and state in embedded mode.
 
 ## Building
 
@@ -32,6 +33,9 @@ photon <URL> [-o DIR] [-c CONNECTIONS] [-l RATE] [--header "K: V"]...
 photon resume <PART_FILE> [-c CONNECTIONS] [-l RATE] [--header "K: V"]...
 photon inspect <PART_FILE>
 photon limits [--clear HOST | --clear-all]
+photon add <URL> [--dir DIR] [--queue QUEUE] [--filename NAME] [--checksum SPEC] [--priority N] [--wait] [--db PATH]
+photon list [--queue QUEUE] [--status STATUS] [--db PATH]
+photon queue <list | create | update | delete | schedule> ...
 ```
 
 Running `photon <URL>` automatically resumes if a matching `.part` file and `.part.photon` sidecar exist in the output directory.
@@ -73,7 +77,7 @@ Caveat: internet numbers depend on the network, route, and time of day. Opening 
 1. **Phase 1: Engine + CLI** (done) - Core multi-connection HTTP(S) engine, probing, positional file writes, retry with backoff, pause/cancel, and a CLI for verification.
 2. **Phase 2: Crash-Safe Resume** (done) - Versioned `.part.photon` sidecar persistence, atomic fsync checkpointing, `If-Range` validation, corruption/truncation safety, and CLI `resume`/`inspect` commands.
 3. **Phase 3: Work-Stealing + Adaptive Connections** (done) - Dynamic work-stealing with atomic bounds, slow-connection stealing, adaptive per-host connection limits persisted to XDG data dir, global and per-download token-bucket speed limiters with live `set_speed_limit`, and local throttled benchmarks.
-4. **Phase 4: Core Daemon + Queue + Scheduler** - `photon-core` with SQLite state, queues, concurrency limits, scheduler, and local IPC server.
+4. **Phase 4: Core Daemon + Queue + Scheduler** (done) - `photon-core` with SQLite state and versioned migrations, queues with concurrency/speed caps and priority/manual ordering, weekly scheduler, categories, checksum verification, crash recovery, opt-in cookie persistence, local Unix-socket IPC (`docs/ipc.md`), and embedded CLI subcommands (`add`, `list`, `queue`).
 5. **Phase 5: Desktop UI** - Tauri 2 + React/TypeScript desktop app (`photon-app`) tuned for Wayland + Hyprland.
 6. **Phase 6: Browser Integration** - Native messaging host (`photon-host`) and MV3 extensions for Chrome and Firefox.
 7. **Phase 7: Packaging + Polish** - AUR PKGBUILD, systemd user service integration, and release automation.
