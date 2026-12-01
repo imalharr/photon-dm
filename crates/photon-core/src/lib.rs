@@ -27,7 +27,7 @@ pub use crate::ipc::{
 pub use crate::manager::{CoreConfig, Manager};
 pub use crate::models::{
     AddDownloadRequest, CoreEvent, DEFAULT_QUEUE_ID, DownloadFilter, DownloadRecord, DownloadState,
-    PostAction, QueueRecord, QueueUpdate, Settings, SpeedLimitTarget,
+    PostAction, ProbeInfo, QueueRecord, QueueUpdate, SegmentSnapshot, Settings, SpeedLimitTarget,
 };
 pub use crate::post_action::{PostActionExecutor, SystemPostActionExecutor};
 pub use crate::schedule::{

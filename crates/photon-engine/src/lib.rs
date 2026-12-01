@@ -267,6 +267,33 @@ impl Downloader {
         self.host_limits.clear_all()
     }
 
+    /// Probes `url` for filename, size, MIME type, and byte-range resumability without downloading.
+    pub async fn probe(
+        &self,
+        url: &str,
+        extra_headers: &[(String, String)],
+    ) -> Result<ProbeResult, DownloadError> {
+        let parsed = Url::parse(url.trim()).map_err(|err| DownloadError::InvalidUrl {
+            url: url.to_owned(),
+            reason: err.to_string(),
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(DownloadError::InvalidUrl {
+                url: url.to_owned(),
+                reason: format!("unsupported scheme '{}'", parsed.scheme()),
+            });
+        }
+        let client = if extra_headers.is_empty() {
+            self.client.clone()
+        } else {
+            let mut merged = self.config.extra_headers.clone();
+            merged.extend_from_slice(extra_headers);
+            build_http_client(&self.config.user_agent, self.config.timeout, &merged, &[])?
+        };
+        let (_ctrl_tx, mut ctrl_rx) = watch::channel(ControlSignal::Run);
+        probe_url(&client, &parsed, &mut ctrl_rx).await
+    }
+
     /// Starts downloading `url` on the active Tokio runtime and returns a [`DownloadHandle`].
     ///
     /// If a matching `.part` + `.part.photon` sidecar already exists in `output_dir`,

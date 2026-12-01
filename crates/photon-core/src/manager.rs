@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use photon_engine::{
     DownloadConfig, DownloadController, DownloadError, DownloadOptions, DownloadStatus, Downloader,
-    SpeedLimiter, sanitize_filename, sidecar_path,
+    SegmentState, SpeedLimiter, sanitize_filename, sidecar_path,
 };
 use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, info, warn};
@@ -19,7 +19,7 @@ use crate::db::{Database, unix_now_secs};
 use crate::error::CoreError;
 use crate::models::{
     AddDownloadRequest, CoreEvent, DEFAULT_QUEUE_ID, DownloadFilter, DownloadRecord, DownloadState,
-    PostAction, QueueRecord, QueueUpdate, Settings, SpeedLimitTarget,
+    PostAction, ProbeInfo, QueueRecord, QueueUpdate, SegmentSnapshot, Settings, SpeedLimitTarget,
 };
 use crate::post_action::{PostActionExecutor, SystemPostActionExecutor};
 use crate::schedule::{Clock, QueueSchedule, SystemClock};
@@ -83,6 +83,8 @@ struct ManagerRuntime {
     queue_limiters: HashMap<String, SpeedLimiter>,
     /// Ephemeral in-memory cookies keyed by download ID (never logged or written to disk).
     memory_cookies: HashMap<String, String>,
+    /// Optional per-download max connections overrides keyed by download ID.
+    per_download_connections: HashMap<String, usize>,
     settings: Settings,
 }
 
@@ -169,6 +171,7 @@ impl Manager {
                 active: HashMap::new(),
                 queue_limiters,
                 memory_cookies: HashMap::new(),
+                per_download_connections: HashMap::new(),
                 settings,
             }),
             wake_notify: Notify::new(),
@@ -295,6 +298,12 @@ impl Manager {
             None
         };
 
+        let initial_status = if req.start_paused {
+            DownloadState::Paused
+        } else {
+            DownloadState::Queued
+        };
+
         let record = DownloadRecord {
             id: id.clone(),
             url: url_trimmed.to_owned(),
@@ -303,7 +312,7 @@ impl Manager {
             dir,
             size: req.size_hint,
             bytes_done: 0,
-            status: DownloadState::Queued,
+            status: initial_status,
             error: None,
             created_at: unix_now_secs(),
             finished_at: None,
@@ -323,15 +332,23 @@ impl Manager {
 
         self.inner.db.insert_download(&record)?;
 
-        if let Some(cookies) = cookie_value {
+        {
             let mut rt = self.lock_runtime();
-            rt.memory_cookies.insert(id, cookies);
+            if let Some(cookies) = cookie_value {
+                rt.memory_cookies.insert(id.clone(), cookies);
+            }
+            if let Some(conns) = req.max_connections {
+                rt.per_download_connections
+                    .insert(id, conns.clamp(1, photon_engine::MAX_CONNECTIONS_LIMIT));
+            }
         }
 
         let _ = self.inner.event_tx.send(CoreEvent::DownloadAdded {
             download: record.clone(),
         });
-        self.wake_scheduler();
+        if !req.start_paused {
+            self.wake_scheduler();
+        }
         Ok(record)
     }
 
@@ -465,6 +482,7 @@ impl Manager {
         let maybe_ctrl = {
             let mut rt = self.lock_runtime();
             rt.memory_cookies.remove(id);
+            rt.per_download_connections.remove(id);
             if let Some(task) = rt.active.get_mut(id) {
                 task.stop_reason = Some(StopReason::UserCancel);
                 Some(task.controller.clone())
@@ -503,6 +521,7 @@ impl Manager {
         let maybe_ctrl = {
             let mut rt = self.lock_runtime();
             rt.memory_cookies.remove(id);
+            rt.per_download_connections.remove(id);
             if let Some(task) = rt.active.get_mut(id) {
                 task.stop_reason = Some(StopReason::UserCancel);
                 Some(task.controller.clone())
@@ -890,6 +909,78 @@ impl Manager {
         Ok(settings)
     }
 
+    /// Probes a remote URL for filename, size, resumability, and auto-detected category.
+    pub async fn probe_url(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<ProbeInfo, CoreError> {
+        let probe = self.inner.downloader.probe(url, headers).await?;
+        let final_url = probe.final_url.to_string();
+        let category = classify(
+            Some(&probe.filename),
+            Some(&final_url),
+            probe.content_type.as_deref(),
+        );
+        Ok(ProbeInfo {
+            url: url.trim().to_owned(),
+            final_url,
+            filename: probe.filename,
+            size: probe.content_length,
+            resumable: probe.accept_ranges,
+            content_type: probe.content_type,
+            category,
+        })
+    }
+
+    /// Clears all learned per-host connection limits persisted by the engine.
+    pub fn clear_host_limits(&self) -> Result<(), CoreError> {
+        self.inner.downloader.clear_all_host_limits()?;
+        Ok(())
+    }
+
+    /// Returns all currently learned per-host connection limits `(host, max_connections)`.
+    #[must_use]
+    pub fn list_host_limits(&self) -> Vec<(String, usize)> {
+        self.inner
+            .downloader
+            .host_limits()
+            .all()
+            .into_iter()
+            .collect()
+    }
+
+    /// Pauses all active and queued downloads. Returns how many downloads were paused.
+    pub fn pause_all(&self) -> Result<usize, CoreError> {
+        let all = self.inner.db.list_downloads(&DownloadFilter::default())?;
+        let mut count = 0usize;
+        for dl in all {
+            if matches!(
+                dl.status,
+                DownloadState::Queued | DownloadState::Probing | DownloadState::Downloading
+            ) && self.pause(&dl.id).is_ok()
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    /// Resumes all paused downloads. Returns how many downloads were re-queued.
+    pub fn resume_all(&self) -> Result<usize, CoreError> {
+        let all = self.inner.db.list_downloads(&DownloadFilter {
+            status: Some(DownloadState::Paused),
+            ..DownloadFilter::default()
+        })?;
+        let mut count = 0usize;
+        for dl in all {
+            if self.resume(&dl.id).is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     /// Stops the background scheduler and pauses all active downloads cleanly.
     pub fn shutdown(&self) {
         let _ = self.inner.shutdown_tx.send(true);
@@ -1044,7 +1135,12 @@ impl Manager {
                 .entry(queue.id.clone())
                 .or_insert_with(|| SpeedLimiter::new(queue.speed_limit))
                 .clone();
-            (ql, rt.settings.default_max_connections)
+            let conns = rt
+                .per_download_connections
+                .get(&dl.id)
+                .copied()
+                .unwrap_or(rt.settings.default_max_connections);
+            (ql, conns)
         };
 
         let mut extra_headers = dl.headers.clone();
@@ -1157,6 +1253,18 @@ impl Manager {
                         );
                     }
 
+                    let segments = ev
+                        .segments
+                        .iter()
+                        .map(|seg| SegmentSnapshot {
+                            id: seg.id,
+                            start: seg.start,
+                            end: seg.end,
+                            bytes_done: seg.bytes_done,
+                            state: segment_state_str(seg.state).to_owned(),
+                        })
+                        .collect();
+
                     let _ = progress_manager
                         .inner
                         .event_tx
@@ -1167,6 +1275,7 @@ impl Manager {
                             speed_bps: ev.speed_bps,
                             active_connections: ev.active_connections(),
                             status: state,
+                            segments,
                         });
                 }
             });
@@ -1318,6 +1427,18 @@ impl Manager {
 
     fn lock_runtime(&self) -> std::sync::MutexGuard<'_, ManagerRuntime> {
         self.inner.runtime.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+fn segment_state_str(state: SegmentState) -> &'static str {
+    match state {
+        SegmentState::Pending => "pending",
+        SegmentState::Active => "active",
+        SegmentState::Retrying => "retrying",
+        SegmentState::Completed => "completed",
+        SegmentState::Paused => "paused",
+        SegmentState::Cancelled => "cancelled",
+        SegmentState::Failed => "failed",
     }
 }
 

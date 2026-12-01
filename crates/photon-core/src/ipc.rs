@@ -399,14 +399,12 @@ fn dispatch_request(req: IpcRequest, manager: &Manager) -> IpcResponse {
                 filename_hint,
                 size_hint,
                 queue_id,
-                category: None,
                 referrer,
                 cookies,
                 headers,
                 user_agent,
                 checksum_expected: checksum,
-                priority: 0,
-                mime_type: None,
+                ..AddDownloadRequest::default()
             };
             match manager.add_download(add_req) {
                 Ok(dl) => IpcResponse::added(dl.id),
