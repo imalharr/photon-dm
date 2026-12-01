@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
 use crate::plan::DownloadPlan;
+use crate::sidecar::SidecarState;
 
 /// Minimum interval between non-terminal progress emissions (~10 Hz max).
 const EMIT_INTERVAL: Duration = Duration::from_millis(100);
@@ -18,6 +19,8 @@ const EMA_ALPHA: f64 = 0.3;
 pub enum DownloadStatus {
     /// Probing the remote URL for size, range support, and filename.
     Probing,
+    /// Previous partial download was discarded and restarted from scratch.
+    Restarted,
     /// Actively transferring data.
     Downloading,
     /// All bytes verified written and `.part` renamed to final destination.
@@ -79,6 +82,8 @@ pub struct ProgressEvent {
     pub status: DownloadStatus,
     /// Resolved output filename, once probing completes.
     pub filename: Option<String>,
+    /// Reason the download was restarted from scratch, if a resume attempt was discarded.
+    pub restarted_reason: Option<String>,
 }
 
 impl ProgressEvent {
@@ -92,6 +97,7 @@ impl ProgressEvent {
             segments: Vec::new(),
             status: DownloadStatus::Probing,
             filename: None,
+            restarted_reason: None,
         }
     }
 
@@ -109,6 +115,7 @@ struct TrackerInner {
     bytes_done: u64,
     total: Option<u64>,
     filename: Option<String>,
+    restarted_reason: Option<String>,
     status: DownloadStatus,
     segments: Vec<SegmentProgress>,
     speed_bps: f64,
@@ -134,6 +141,7 @@ impl ProgressTracker {
             bytes_done: 0,
             total: None,
             filename: None,
+            restarted_reason: None,
             status: DownloadStatus::Probing,
             segments: Vec::new(),
             speed_bps: 0.0,
@@ -188,6 +196,55 @@ impl ProgressTracker {
                     }];
                 }
             }
+            snapshot(&guard)
+        };
+        let _ = self.tx.send(event);
+    }
+
+    /// Initializes the segment table and already-downloaded byte counts when resuming from a sidecar.
+    pub fn start_from_sidecar(&self, filename: String, state: &SidecarState) {
+        let event = {
+            let mut guard = self.lock_inner();
+            let initial_done = state.bytes_done();
+            guard.filename = Some(filename);
+            guard.status = DownloadStatus::Downloading;
+            guard.total = state.total_size;
+            guard.bytes_done = initial_done;
+            guard.last_bytes = initial_done;
+            guard.last_emit = Instant::now();
+            guard.speed_bps = 0.0;
+            guard.segments = state
+                .segments
+                .iter()
+                .map(|s| SegmentProgress {
+                    id: s.id,
+                    start: s.start,
+                    end: s.end,
+                    bytes_done: s.bytes_done(),
+                    state: if s.is_complete() {
+                        SegmentState::Completed
+                    } else {
+                        SegmentState::Pending
+                    },
+                })
+                .collect();
+            snapshot(&guard)
+        };
+        let _ = self.tx.send(event);
+    }
+
+    /// Emits an immediate [`DownloadStatus::Restarted`] event and retains `reason` on subsequent
+    /// snapshots so watch-channel consumers can always observe that a restart happened.
+    pub fn emit_restarted(&self, reason: String) {
+        let event = {
+            let mut guard = self.lock_inner();
+            guard.restarted_reason = Some(reason);
+            guard.status = DownloadStatus::Restarted;
+            guard.bytes_done = 0;
+            guard.last_bytes = 0;
+            guard.speed_bps = 0.0;
+            guard.segments.clear();
+            guard.last_emit = Instant::now();
             snapshot(&guard)
         };
         let _ = self.tx.send(event);
@@ -289,5 +346,6 @@ fn snapshot(guard: &TrackerInner) -> ProgressEvent {
         segments: guard.segments.clone(),
         status: guard.status,
         filename: guard.filename.clone(),
+        restarted_reason: guard.restarted_reason.clone(),
     }
 }

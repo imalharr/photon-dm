@@ -92,6 +92,20 @@ pub enum DownloadError {
     #[error("download cancelled")]
     Cancelled,
 
+    /// Part file or sidecar cannot be resumed (missing, corrupt, or unsupported version).
+    #[error("download is not resumable: {reason}")]
+    NotResumable {
+        /// Explanation of why the download cannot be resumed.
+        reason: String,
+    },
+
+    /// Remote resource changed between probe/runs (validators, size, or HTTP 200 on If-Range).
+    #[error("remote file changed: {reason}")]
+    RemoteFileChanged {
+        /// Explanation of what changed on the remote server.
+        reason: String,
+    },
+
     /// Internal task join or channel failure.
     #[error("internal task error: {0}")]
     Internal(String),

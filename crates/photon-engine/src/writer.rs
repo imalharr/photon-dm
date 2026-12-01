@@ -47,6 +47,46 @@ impl PartWriter {
         })
     }
 
+    /// Opens an existing `.part` file for resuming without truncating existing bytes.
+    ///
+    /// If `expected_size` is `Some(size)` and the file is currently shorter than `size`,
+    /// extends the file length to `size` so positional writes remain preallocated.
+    pub async fn open_existing(
+        part_path: PathBuf,
+        expected_size: Option<u64>,
+    ) -> Result<Self, DownloadError> {
+        let path_for_open = part_path.clone();
+        let file = spawn_blocking(move || -> std::io::Result<File> {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path_for_open)?;
+            if let Some(size) = expected_size {
+                let current_len = file.metadata()?.len();
+                if current_len < size {
+                    file.set_len(size)?;
+                }
+            }
+            Ok(file)
+        })
+        .await
+        .map_err(|err| DownloadError::Internal(format!("file open task failed: {err}")))??;
+
+        Ok(Self {
+            file: Arc::new(file),
+            part_path,
+        })
+    }
+
+    /// Flushes all written data for the `.part` file to persistent storage (`fdatasync`).
+    pub async fn sync_data(&self) -> Result<(), DownloadError> {
+        let file = Arc::clone(&self.file);
+        spawn_blocking(move || file.sync_data())
+            .await
+            .map_err(|err| DownloadError::Internal(format!("sync_data task failed: {err}")))??;
+        Ok(())
+    }
+
     /// Writes `data` at `offset` using positional I/O (`pwrite` via `FileExt::write_all_at`).
     pub async fn write_at(&self, offset: u64, data: Bytes) -> Result<(), DownloadError> {
         if data.is_empty() {
