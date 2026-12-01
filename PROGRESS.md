@@ -88,3 +88,26 @@
   - `photon-app`: `npm run lint`, `npx tsc --noEmit`, `npm test` (11 passed), `npm run build`: pass
   - `extension`: `npm run lint`, `npx tsc --noEmit`, `npm test` (15 passed), `npm run build`, `npm run validate`, `npx web-ext lint --source-dir dist/firefox` (0 errors, 0 warnings, 0 notices): pass
   - Isolated temp-HOME test of `scripts/install-native-host.sh` and `scripts/uninstall-native-host.sh` (idempotent install/uninstall + JSON validation): pass
+
+
+## Phase 7: Packaging + Release Prep
+- Timestamp: 2026-12-01 09:15 IST
+- Branch: `phase-7-packaging`
+- Summary:
+  - Designed original geometric SVG icon (`assets/icons/photon.svg`, incoming beam splitting into three parallel rays on transparent background) and wrote `scripts/export-icons.sh` exporting 16, 32, 48, 64, 128, 256, and 512 px PNGs into `assets/icons/hicolor/`, `photon-app/src-tauri/icons/`, and `extension/icons/`.
+  - Added Linux desktop integration: `packaging/linux/photon.desktop` (`Categories=Network;FileTransfer;`, `StartupWMClass=photon-app`, no risky `MimeType` entries) and `packaging/linux/io.github.imalharr.Photon.metainfo.xml`, validated with `appstreamcli validate --pedantic --no-net` and `desktop-file-validate`.
+  - Added Arch / CachyOS `packaging/arch/PKGBUILD` building from the `v$pkgver` tag tarball and installing `photon-app`, `photon-host`, `photon` CLI, desktop entry, hicolor icons, AppStream metainfo, license, and system native-messaging manifests (`/etc/opt/chrome/native-messaging-hosts`, `/etc/chromium/native-messaging-hosts`, `/usr/lib/mozilla/native-messaging-hosts`). Verified with a full local `makepkg -f --noconfirm --nodeps` test build from a `git archive` tarball (`namcap` not installed; recorded in `BLOCKED.md`).
+  - Enabled Tauri 2 bundling (`@tauri-apps/cli` devDependency, `bundle.active: true`) and verified local `NO_STRIP=true npx tauri build --bundles appimage,deb`, producing `Photon_0.1.0_amd64.AppImage` (114.18 MiB) and `Photon_0.1.0_amd64.deb` (9.84 MiB). Documented `scripts/install-native-host.sh` for AppImage browser integration in `README.md`.
+  - Added `.github/workflows/ci.yml` and `.github/workflows/release.yml` (tag `v*`, draft release only, attaching AppImage, `.deb`, CLI/host tarball, Chrome/Firefox extension zips, and `SHA256SUMS.txt`).
+  - Completed release documentation: updated `README.md`, added `CONTRIBUTING.md`, `CHANGELOG.md` (`0.1.0`), `docs/architecture.md`, and `SECURITY.md` (with verified no-telemetry grep audit).
+  - Ran honest audit: zero `unwrap(`, `expect(`, `todo!`, `unimplemented!`, `TODO`, or `FIXME` in non-test code; zero em dashes, emojis, or banned style words in docs and packaging files.
+  - Verified clean-clone build from scratch (`git clone` -> `photon-app` `npm ci`/lint/typecheck/test/build, `extension` `npm ci`/lint/typecheck/test/build/validate, `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`).
+- Test results:
+  - `appstreamcli validate --pedantic --no-net packaging/linux/io.github.imalharr.Photon.metainfo.xml`: pass
+  - `desktop-file-validate packaging/linux/photon.desktop`: pass
+  - Local `makepkg -f --noconfirm --nodeps` test build: pass (all expected package paths verified)
+  - Local `NO_STRIP=true npx tauri build --bundles appimage,deb`: pass (`Photon_0.1.0_amd64.AppImage` + `Photon_0.1.0_amd64.deb`)
+  - Clean-clone verification:
+    - `photon-app`: `npm ci`, `npm run lint`, `npx tsc --noEmit`, `npm test` (11 passed), `npm run build`: pass
+    - `extension`: `npm ci`, `npm run lint`, `npx tsc --noEmit`, `npm test` (23 passed), `npm run build`, `npm run validate`: pass
+    - Rust workspace: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` (103 passed, 0 failed): pass

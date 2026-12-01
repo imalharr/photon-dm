@@ -102,3 +102,18 @@ This file records design decisions made during unattended implementation phases.
 ### 3. Safe fallback and Alt-key bypass in the extension
 - Decision: Only cancel and erase the browser's own download after `runtime.sendNativeMessage` returns `{ ok: true }`. Implement "hold Alt to download normally" via a minimal content script (`altTracker.ts`) that reports Alt+click events to the background script with a 3-second bypass window.
 - Reason: Guarantees downloads are never lost if the native host is missing or returns an error, and provides Alt-key bypass consistently across Chrome (`onDeterminingFilename`) and Firefox (`onCreated`), where the `downloads` API does not expose keyboard modifier state.
+
+
+## Phase 7: Packaging + Release Prep
+
+### 1. Geometric icon and PNG export pipeline
+- Decision: Authored an original transparent-background geometric SVG (`assets/icons/photon.svg`) showing a single beam splitting into three parallel rays, and added `scripts/export-icons.sh` using `rsvg-convert` (with `magick` fallback) to export 16, 32, 48, 64, 128, 256, and 512 px PNGs into `assets/icons/hicolor/`, `photon-app/src-tauri/icons/`, and `extension/icons/`.
+- Reason: Avoids emoji or rounded-square-with-glyph marks, keeps all three icon consumers synchronized from a single SVG source, and uses tools already installed on CachyOS/Arch.
+
+### 2. Tauri CLI as devDependency and `bundle.category = "Utility"`
+- Decision: Added `@tauri-apps/cli` to `photon-app/package.json` `devDependencies` (with `"tauri": "tauri"` script) and set `bundle.category` to `"Utility"` in `photon-app/src-tauri/tauri.conf.json`, while keeping `Categories=Network;FileTransfer;` in `packaging/linux/photon.desktop` and `io.github.imalharr.Photon.metainfo.xml`.
+- Reason: Keeps `npx tauri build --bundles appimage,deb` reproducible in both local environments and GitHub Actions without requiring a global `cargo install tauri-cli`. Tauri 2's `bundle.category` parser accepts macOS `AppCategory` enum values (`Utility`) and rejects FreeDesktop `"Network"`.
+
+### 3. Arch PKGBUILD options and draft-only GitHub release workflow
+- Decision: Set `options=('!lto')` and `sha256sums=('SKIP')` (with a comment to run `updpkgsums` after tagging) in `packaging/arch/PKGBUILD`, and used `gh release create "${GITHUB_REF_NAME}" --draft` in `.github/workflows/release.yml` with `NO_STRIP=true` for Tauri AppImage bundling on Ubuntu 24.04.
+- Reason: `!lto` avoids Arch `makepkg.conf` C/Rust LTO mismatches on native crates like `ring`; a tag tarball checksum cannot be known prior to tagging the commit containing the PKGBUILD; `NO_STRIP=true` avoids Ubuntu 24.04 `linuxdeploy` strip failures; and `--draft` enforces the rule against publishing non-draft releases.
