@@ -431,3 +431,109 @@ fn app_not_running_and_missing_binary_returns_error() {
     let status = child.wait().expect("wait host");
     assert!(status.success());
 }
+
+#[test]
+fn concurrent_cold_start_launches_app_only_once() {
+    let tmp = TempDir::new().expect("temp dir");
+    let sock_path = tmp.path().join("concurrent.sock");
+    let state_dir = tmp.path().join("state");
+    let launch_log = tmp.path().join("launches.log");
+    let fake_app = tmp.path().join("fake-photon-app-concurrent");
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, socket, time
+
+sock_path = {sock:?}
+launch_log = {launch_log:?}
+
+with open(launch_log, "a") as f:
+    f.write(str(os.getpid()) + "\n")
+
+time.sleep(0.2)
+
+srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+srv.bind(sock_path)
+srv.listen(16)
+srv.settimeout(5.0)
+handled = 0
+while handled < 3:
+    conn, _ = srv.accept()
+    with conn:
+        data = b""
+        while b"\n" not in data:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        if not data:
+            continue
+        req = json.loads(data.decode("utf-8").strip())
+        if req.get("type") == "ping":
+            resp = {{"ok": True, "version": 1, "message": "pong"}}
+        elif req.get("type") == "add_download":
+            handled += 1
+            resp = {{"ok": True, "id": f"dl-{{handled}}", "message": "queued"}}
+        else:
+            resp = {{"ok": False, "error": "unexpected"}}
+        conn.sendall((json.dumps(resp) + "\n").encode("utf-8"))
+srv.close()
+"#,
+        sock = sock_path.to_str().unwrap(),
+        launch_log = launch_log.to_str().unwrap(),
+    );
+    std::fs::write(&fake_app, script).expect("write fake app");
+    std::fs::set_permissions(&fake_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let handles: Vec<_> = (0..3)
+        .map(|idx| {
+            let sock = sock_path.clone();
+            let app = fake_app.clone();
+            let state = state_dir.clone();
+            std::thread::spawn(move || {
+                let mut child = Command::new(host_bin())
+                    .env("PHOTON_SOCKET_PATH", &sock)
+                    .env("PHOTON_APP_BIN", &app)
+                    .env("PHOTON_LAUNCH_TIMEOUT_MS", "4000")
+                    .env("XDG_STATE_HOME", &state)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .expect("spawn photon-host");
+
+                let mut stdin = child.stdin.take().unwrap();
+                let mut stdout = child.stdout.take().unwrap();
+
+                let add = json!({
+                    "type": "add",
+                    "url": format!("https://example.org/file-{idx}.iso")
+                })
+                .to_string();
+                stdin.write_all(&encode_frame(add.as_bytes())).unwrap();
+                stdin.flush().unwrap();
+
+                let resp = read_frame(&mut stdout).expect("add reply");
+                assert_eq!(resp["ok"], true, "worker {idx} failed: {resp}");
+
+                drop(stdin);
+                let status = child.wait().expect("wait host");
+                assert!(status.success());
+            })
+        })
+        .collect();
+
+    for handle in handles {
+        handle.join().expect("worker panicked");
+    }
+
+    let launches: Vec<_> = std::fs::read_to_string(&launch_log)
+        .expect("read launch log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        launches.len(),
+        1,
+        "expected exactly 1 app launch, got {launches:?}"
+    );
+}

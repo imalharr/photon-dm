@@ -61,6 +61,16 @@ interface RawBrowserNamespace {
         callback?: () => void,
       ): Promise<void> | void;
     };
+    session?: {
+      get(
+        keys: string | string[],
+        callback?: (items: Record<string, unknown>) => void,
+      ): Promise<Record<string, unknown>> | void;
+      set(
+        items: Record<string, unknown>,
+        callback?: () => void,
+      ): Promise<void> | void;
+    };
   };
   cookies?: {
     getAll(
@@ -184,6 +194,35 @@ export function getBrowserApi() {
       );
     },
 
+    async sessionStorageGet(key: string): Promise<Record<string, unknown>> {
+      if (!api.storage.session) {
+        return {};
+      }
+      try {
+        const result = await wrapAsync<Record<string, unknown>>(
+          isPromiseBased,
+          api,
+          (cb) => api.storage.session!.get(key, cb),
+        );
+        return result && typeof result === "object" ? result : {};
+      } catch {
+        return {};
+      }
+    },
+
+    async sessionStorageSet(items: Record<string, unknown>): Promise<void> {
+      if (!api.storage.session) {
+        return;
+      }
+      try {
+        await wrapAsync<void>(isPromiseBased, api, (cb) =>
+          api.storage.session!.set(items, cb),
+        );
+      } catch {
+        // Ignore session storage errors; in-memory fallback remains active.
+      }
+    },
+
     async getCookiesForUrl(url: string): Promise<CookieEntry[]> {
       if (!api.cookies) {
         return [];
@@ -225,25 +264,30 @@ export function getBrowserApi() {
       if (!api.scripting) {
         return [];
       }
-      const results = await api.scripting.executeScript({
-        target: { tabId },
-        func: () => {
-          const sel = window.getSelection();
-          if (!sel || sel.rangeCount === 0) {
-            return [] as string[];
-          }
-          const links: string[] = [];
-          const anchors = document.querySelectorAll<HTMLAnchorElement>("a[href]");
-          for (const anchor of anchors) {
-            if (sel.containsNode(anchor, true) && anchor.href) {
-              links.push(anchor.href);
+      try {
+        const results = await api.scripting.executeScript({
+          target: { tabId },
+          func: () => {
+            const sel = window.getSelection();
+            if (!sel || sel.rangeCount === 0) {
+              return [] as string[];
             }
-          }
-          return links;
-        },
-      });
-      const first = results[0]?.result;
-      return Array.isArray(first) ? first : [];
+            const links: string[] = [];
+            const anchors = document.querySelectorAll<HTMLAnchorElement>("a[href]");
+            for (const anchor of anchors) {
+              if (sel.containsNode(anchor, true) && anchor.href) {
+                links.push(anchor.href);
+              }
+            }
+            return links;
+          },
+        });
+        const first = results[0]?.result;
+        return Array.isArray(first) ? first : [];
+      } catch {
+        // Restricted pages (browser internal pages, extension stores, PDF viewers) block scripting.
+        return [];
+      }
     },
   };
 }
