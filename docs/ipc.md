@@ -52,7 +52,8 @@ Queues a new download in the running core instance. Only `"url"` is required; al
   "user_agent": "Mozilla/5.0 ...",
   "dir": "/home/user/Downloads/Disk Images",
   "queue_id": "default",
-  "checksum": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  "checksum": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "mime_type": "application/x-iso9660-image"
 }
 ```
 

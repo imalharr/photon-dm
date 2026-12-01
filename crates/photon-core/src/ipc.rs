@@ -75,6 +75,9 @@ pub enum IpcRequest {
         /// Optional expected checksum (`sha256:<hex>`, `sha1:<hex>`, `md5:<hex>`).
         #[serde(default)]
         checksum: Option<String>,
+        /// Optional MIME type hint for initial categorization.
+        #[serde(default)]
+        mime_type: Option<String>,
     },
     /// Request the running desktop UI to bring its window to the foreground.
     Focus,
@@ -96,6 +99,7 @@ impl fmt::Debug for IpcRequest {
                 dir,
                 queue_id,
                 checksum,
+                mime_type,
             } => f
                 .debug_struct("IpcRequest::AddDownload")
                 .field("url", url)
@@ -108,6 +112,7 @@ impl fmt::Debug for IpcRequest {
                 .field("dir", dir)
                 .field("queue_id", queue_id)
                 .field("checksum", checksum)
+                .field("mime_type", mime_type)
                 .finish(),
         }
     }
@@ -392,6 +397,7 @@ fn dispatch_request(req: IpcRequest, manager: &Manager) -> IpcResponse {
             dir,
             queue_id,
             checksum,
+            mime_type,
         } => {
             let add_req = AddDownloadRequest {
                 url,
@@ -404,6 +410,7 @@ fn dispatch_request(req: IpcRequest, manager: &Manager) -> IpcResponse {
                 headers,
                 user_agent,
                 checksum_expected: checksum,
+                mime_type,
                 ..AddDownloadRequest::default()
             };
             match manager.add_download(add_req) {

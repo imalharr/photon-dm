@@ -51,6 +51,7 @@ fn main() {
                 dir: None,
                 queue_id: None,
                 checksum: None,
+                mime_type: None,
             })
             .collect();
         requests.push(IpcRequest::Focus);
