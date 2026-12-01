@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use indicatif::{ProgressBar, ProgressStyle};
 use photon_engine::{
     DEFAULT_MAX_CONNECTIONS, DownloadConfig, DownloadError, DownloadHandle, DownloadStatus,
-    Downloader, MAX_CONNECTIONS_LIMIT, ProgressEvent, inspect_part,
+    Downloader, HostLimitStore, MAX_CONNECTIONS_LIMIT, ProgressEvent, inspect_part,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -47,6 +47,16 @@ struct Cli {
     /// Extra HTTP header in "Key: Value" format (repeatable).
     #[arg(long = "header", value_name = "K: V", value_parser = parse_header)]
     headers: Vec<(String, String)>,
+
+    /// Speed limit in bytes/sec (supports K/M/G suffixes; 0 means unlimited).
+    #[arg(
+        short = 'l',
+        long = "limit",
+        value_name = "RATE",
+        default_value_t = 0,
+        value_parser = parse_rate
+    )]
+    limit: u64,
 }
 
 #[derive(Debug, Subcommand)]
@@ -68,11 +78,31 @@ enum Command {
         /// Extra HTTP header in "Key: Value" format (repeatable; overrides headers saved in sidecar).
         #[arg(long = "header", value_name = "K: V", value_parser = parse_header)]
         headers: Vec<(String, String)>,
+
+        /// Speed limit in bytes/sec (supports K/M/G suffixes; 0 means unlimited).
+        #[arg(
+            short = 'l',
+            long = "limit",
+            value_name = "RATE",
+            default_value_t = 0,
+            value_parser = parse_rate
+        )]
+        limit: u64,
     },
     /// Inspect a .part file and its .part.photon sidecar state.
     Inspect {
         /// Path to the .part file to inspect.
         part_file: PathBuf,
+    },
+    /// Show or clear learned per-host connection limits.
+    Limits {
+        /// Clear the learned limit for a specific host, or omit value with --clear-all.
+        #[arg(long = "clear", value_name = "HOST")]
+        clear_host: Option<String>,
+
+        /// Clear all learned per-host connection limits.
+        #[arg(long = "clear-all")]
+        clear_all: bool,
     },
 }
 
@@ -100,6 +130,29 @@ fn parse_header(raw: &str) -> Result<(String, String), String> {
     Ok((key.to_owned(), value.to_owned()))
 }
 
+fn parse_rate(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("speed limit cannot be empty".to_owned());
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    let (num_str, mult) = if let Some(s) = upper.strip_suffix('K') {
+        (s, 1024u64)
+    } else if let Some(s) = upper.strip_suffix('M') {
+        (s, 1024 * 1024)
+    } else if let Some(s) = upper.strip_suffix('G') {
+        (s, 1024 * 1024 * 1024)
+    } else {
+        (upper.as_str(), 1)
+    };
+    let val: u64 = num_str
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid speed limit '{raw}'"))?;
+    val.checked_mul(mult)
+        .ok_or_else(|| format!("speed limit '{raw}' is too large"))
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
@@ -112,10 +165,15 @@ async fn main() -> ExitCode {
 
     match cli.command {
         Some(Command::Inspect { part_file }) => run_inspect(part_file),
+        Some(Command::Limits {
+            clear_host,
+            clear_all,
+        }) => run_limits(clear_host, clear_all),
         Some(Command::Resume {
             part_file,
             connections,
             headers,
+            limit,
         }) => {
             let output_dir = part_file
                 .parent()
@@ -123,6 +181,7 @@ async fn main() -> ExitCode {
                 .map_or_else(|| PathBuf::from("."), PathBuf::from);
             let mut config = DownloadConfig {
                 output_dir,
+                speed_limit: limit,
                 ..DownloadConfig::default()
             };
             if let Some(saved) = inspect_part(&part_file).config {
@@ -163,6 +222,7 @@ async fn main() -> ExitCode {
                 max_connections: cli.connections,
                 extra_headers: cli.headers,
                 output_dir: cli.output,
+                speed_limit: cli.limit,
                 ..DownloadConfig::default()
             };
             let downloader = match Downloader::new(config) {
@@ -176,6 +236,42 @@ async fn main() -> ExitCode {
             drive_download(handle).await
         }
     }
+}
+
+fn run_limits(clear_host: Option<String>, clear_all: bool) -> ExitCode {
+    let store = HostLimitStore::open(None);
+    if clear_all {
+        if let Err(err) = store.clear_all() {
+            eprintln!("error: {err}");
+            return ExitCode::FAILURE;
+        }
+        println!("Cleared all learned host connection limits.");
+        return ExitCode::SUCCESS;
+    }
+    if let Some(host) = clear_host {
+        match store.clear_host(&host) {
+            Ok(true) => println!("Cleared learned connection limit for {host}."),
+            Ok(false) => println!("No learned connection limit stored for {host}."),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let entries = store.all();
+    if let Some(path) = store.path() {
+        println!("Store: {}", path.display());
+    }
+    if entries.is_empty() {
+        println!("No learned per-host connection limits.");
+    } else {
+        for (host, limit) in entries {
+            println!("  {host}: {limit}");
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_inspect(part_file: PathBuf) -> ExitCode {
