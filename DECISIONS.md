@@ -88,3 +88,17 @@ This file records design decisions made during unattended implementation phases.
 ### 4. Initializing `photon-core::Manager` inside Tauri's Tokio runtime
 - Decision: Construct `Manager::new(default_core_config())` inside `tauri::async_runtime::block_on(...)` during Tauri `setup`, and run single-instance IPC forwarding (`try_forward_to_running_instance`) before GTK initialization in `main.rs`.
 - Reason: Tauri's `setup` callback runs on the GTK main thread outside a Tokio reactor context, while `Manager::new` spawns the async scheduler loop. Doing single-instance forwarding before GTK init also makes second launches exit immediately without flashing a window.
+
+## Phase 6: Browser Extension + Native Host
+
+### 1. Native messaging host name and extension identifiers
+- Decision: Use `io.github.imalharr.photon` as the native messaging host name, `photon@imalharr.github.io` as the Firefox Gecko add-on ID (`strict_min_version: "142.0"` with `data_collection_permissions.required: ["none"]`), and a deterministic 2048-bit RSA public key in the Chrome MV3 manifest yielding extension ID `pkpcmnhjddlikjkcncbkkbbmhnlfhfjc`.
+- Reason: Matches Chrome and Firefox native host naming rules (alphanumeric, underscores, dots), keeps the unpacked Chrome extension ID stable for `allowed_origins`, satisfies Firefox `web-ext lint` with zero warnings, and keeps private signing keys out of the repository.
+
+### 2. Forwarding `mime_type` through `photon-core` IPC
+- Decision: Added an optional `#[serde(default)] mime_type: Option<String>` field to `IpcRequest::AddDownload` in `photon-core` so `photon-host` can pass browser-reported MIME types straight into `AddDownloadRequest::mime_type`.
+- Reason: Backward-compatible with existing IPC clients and lets `photon-core` categorize browser downloads accurately before the first probe finishes.
+
+### 3. Safe fallback and Alt-key bypass in the extension
+- Decision: Only cancel and erase the browser's own download after `runtime.sendNativeMessage` returns `{ ok: true }`. Implement "hold Alt to download normally" via a minimal content script (`altTracker.ts`) that reports Alt+click events to the background script with a 3-second bypass window.
+- Reason: Guarantees downloads are never lost if the native host is missing or returns an error, and provides Alt-key bypass consistently across Chrome (`onDeterminingFilename`) and Firefox (`onCreated`), where the `downloads` API does not expose keyboard modifier state.

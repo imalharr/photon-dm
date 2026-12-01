@@ -71,3 +71,20 @@
   - `cargo clippy --workspace --all-targets -- -D warnings`: pass
   - `cargo test --workspace`: 90 passed, 0 failed (7 `photon-app` command/batcher tests, 14 core integration tests, 8 core unit tests, 1 core CLI test, 6 CLI tests, 19 engine unit tests, 14 Phase 1 engine tests, 8 Phase 2 resume tests, 12 Phase 3 engine tests, 1 doctest)
   - `cargo build -p photon-app` and `./target/debug/photon-app --version`: pass (`photon-app 0.1.0`)
+
+## Phase 6: Browser Extension + Native Host
+- Timestamp: 2026-12-01 08:35 IST
+- Branch: `phase-6-extension`
+- Summary:
+  - Added optional `mime_type` forwarding to `photon_core::ipc::IpcRequest::AddDownload` and updated `docs/ipc.md`.
+  - Created `crates/photon-host` (native messaging host binary `io.github.imalharr.photon`): speaks 4-byte little-endian length-prefixed JSON on stdin/stdout, handles `hello`, `ping`, and `add`, logs only to `$XDG_STATE_HOME/photon/photon-host.log` (or stderr fallback, never stdout, with cookies redacted), forwards downloads to `photon-core` Unix-socket IPC, launches `photon-app` with detached stdio and waits up to 5 seconds when the app is not running, and handles partial reads, malformed JSON, >1 MiB frames, truncated frames, and closed pipes cleanly.
+  - Created `extension/` (shared TypeScript + esbuild MV3 codebase building `extension/dist/chrome` with service worker and deterministic Chrome extension ID `pkpcmnhjddlikjkcncbkkbbmhnlfhfjc`, and `extension/dist/firefox` with `background.scripts` and Gecko ID `photon@imalharr.github.io`). Implemented rules engine (enabled toggle, 2 MiB default minimum size, included/excluded extensions, excluded domains, Alt-click bypass via `altTracker.ts`), safe fallback (cancel/erase browser download only after host acknowledgment), cookie collection, link and selection context menus, popup (toggle + host status + options link), and options page using the desktop app's CSS variable palette.
+  - Added idempotent `scripts/install-native-host.sh` and `scripts/uninstall-native-host.sh` targeting `~/.local/bin/photon-host` and all 7 Linux browser native messaging directories (Chrome, Chromium, Brave, Vivaldi, Edge, Opera, Firefox), verified in an isolated temporary `$HOME`.
+  - Added `docs/extension-testing.md` with manual unpacked Chrome and temporary Firefox load steps, key regeneration instructions, and documented the Flatpak/Snap sandbox limitation in `README.md`.
+- Test results:
+  - `cargo fmt --check`: pass
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass
+  - `cargo test --workspace`: 102 passed, 0 failed (3 `photon-host` unit tests, 6 `photon-host` binary protocol/socket/launch integration tests, 10 `photon-app` tests, 22 `photon-core` tests, 7 `photon-cli` tests, 53 `photon-engine` tests, 1 doctest)
+  - `photon-app`: `npm run lint`, `npx tsc --noEmit`, `npm test` (11 passed), `npm run build`: pass
+  - `extension`: `npm run lint`, `npx tsc --noEmit`, `npm test` (15 passed), `npm run build`, `npm run validate`, `npx web-ext lint --source-dir dist/firefox` (0 errors, 0 warnings, 0 notices): pass
+  - Isolated temp-HOME test of `scripts/install-native-host.sh` and `scripts/uninstall-native-host.sh` (idempotent install/uninstall + JSON validation): pass
