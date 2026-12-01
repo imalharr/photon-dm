@@ -174,6 +174,7 @@ export type CoreEvent =
 export interface CoreEventBatch {
   progress: ProgressSnapshot[];
   events: CoreEvent[];
+  resync?: boolean;
 }
 
 export type SidebarFilter =

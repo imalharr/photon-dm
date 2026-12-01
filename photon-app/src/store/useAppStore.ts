@@ -95,6 +95,8 @@ export const useAppStore = create<AppStoreState>((set) => ({
       let queues = state.queues;
       let metricsById = state.metricsById;
       let selectedIds = state.selectedIds;
+      let filter = state.filter;
+      let settings = state.settings;
       let downloadsCloned = false;
       let queuesCloned = false;
       let metricsCloned = false;
@@ -117,6 +119,44 @@ export const useAppStore = create<AppStoreState>((set) => ({
           metricsCloned = true;
         }
       };
+
+      // Apply progress snapshots first so discrete state transitions in the same
+      // batch (completed, paused, failed, removed) always take precedence.
+      if (batch.progress.length > 0) {
+        ensureDownloads();
+        ensureMetrics();
+        const byId = new Map<string, number>();
+        for (let i = 0; i < downloads.length; i += 1) {
+          const d = downloads[i];
+          if (d) byId.set(d.id, i);
+        }
+
+        for (const snap of batch.progress) {
+          const idx = byId.get(snap.id);
+          if (idx !== undefined) {
+            const existing = downloads[idx];
+            if (existing) {
+              downloads[idx] = {
+                ...existing,
+                bytes_done: snap.bytes_done,
+                size: snap.total ?? existing.size,
+                status: snap.status,
+              };
+            }
+          }
+          const prev = metricsById[snap.id];
+          const history = prev ? [...prev.speed_history, snap.speed_bps] : [snap.speed_bps];
+          if (history.length > MAX_SPEED_SAMPLES) {
+            history.splice(0, history.length - MAX_SPEED_SAMPLES);
+          }
+          metricsById[snap.id] = {
+            speed_bps: snap.speed_bps,
+            active_connections: snap.active_connections,
+            segments: snap.segments,
+            speed_history: history,
+          };
+        }
+      }
 
       for (const ev of batch.events) {
         switch (ev.event) {
@@ -178,6 +218,38 @@ export const useAppStore = create<AppStoreState>((set) => ({
           case "queue_removed": {
             ensureQueues();
             queues = queues.filter((q) => q.id !== ev.id);
+            if (filter.kind === "queue" && filter.queueId === ev.id) {
+              filter = { kind: "status", value: "all" };
+            }
+            break;
+          }
+          case "settings_updated": {
+            if (settings) {
+              const s = ev.settings;
+              settings = {
+                ...settings,
+                global_speed_limit:
+                  typeof s.global_speed_limit === "number"
+                    ? s.global_speed_limit
+                    : settings.global_speed_limit,
+                default_max_connections:
+                  typeof s.default_max_connections === "number"
+                    ? s.default_max_connections
+                    : settings.default_max_connections,
+                auto_resume_on_startup:
+                  typeof s.auto_resume_on_startup === "boolean"
+                    ? s.auto_resume_on_startup
+                    : settings.auto_resume_on_startup,
+                keep_cookies_for_resume:
+                  typeof s.keep_cookies_for_resume === "boolean"
+                    ? s.keep_cookies_for_resume
+                    : settings.keep_cookies_for_resume,
+                allow_power_actions:
+                  typeof s.allow_power_actions === "boolean"
+                    ? s.allow_power_actions
+                    : settings.allow_power_actions,
+              };
+            }
             break;
           }
           default:
@@ -185,43 +257,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
         }
       }
 
-      if (batch.progress.length > 0) {
-        ensureDownloads();
-        ensureMetrics();
-        const byId = new Map<string, number>();
-        for (let i = 0; i < downloads.length; i += 1) {
-          const d = downloads[i];
-          if (d) byId.set(d.id, i);
-        }
-
-        for (const snap of batch.progress) {
-          const idx = byId.get(snap.id);
-          if (idx !== undefined) {
-            const existing = downloads[idx];
-            if (existing) {
-              downloads[idx] = {
-                ...existing,
-                bytes_done: snap.bytes_done,
-                size: snap.total ?? existing.size,
-                status: snap.status,
-              };
-            }
-          }
-          const prev = metricsById[snap.id];
-          const history = prev ? [...prev.speed_history, snap.speed_bps] : [snap.speed_bps];
-          if (history.length > MAX_SPEED_SAMPLES) {
-            history.splice(0, history.length - MAX_SPEED_SAMPLES);
-          }
-          metricsById[snap.id] = {
-            speed_bps: snap.speed_bps,
-            active_connections: snap.active_connections,
-            segments: snap.segments,
-            speed_history: history,
-          };
-        }
-      }
-
-      return { downloads, queues, metricsById, selectedIds };
+      return { downloads, queues, metricsById, selectedIds, filter, settings };
     });
   },
 

@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { AddDownloadDialog } from "../components/AddDownloadDialog";
@@ -128,14 +128,44 @@ describe("AddDownloadDialog", () => {
 
     const submitted = mockAddDownloads.mock.calls[0]?.[0] as Array<{
       url: string;
+      dir: string | null;
       filename_hint: string;
       start_paused: boolean;
     }>;
     expect(submitted).toHaveLength(2);
     expect(submitted[0]?.url).toBe("https://example.com/a.iso");
+    expect(submitted[0]?.dir).toBeNull();
     expect(submitted[0]?.filename_hint).toBe("linux.iso");
     expect(submitted[0]?.start_paused).toBe(true);
     expect(submitted[1]?.url).toBe("http://example.org/b.tar.xz");
+    expect(submitted[1]?.dir).toBeNull();
     expect(submitted[1]?.start_paused).toBe(true);
+  });
+
+  it("preserves user input when queues update in the background", async () => {
+    const user = userEvent.setup();
+    render(<AddDownloadDialog />);
+
+    const textarea = screen.getByLabelText(/URLs \(one per line\)/i);
+    await user.type(textarea, "https://example.com/keep-me.bin");
+
+    act(() => {
+      useAppStore.setState({
+        queues: [
+          {
+            id: "default",
+            name: "Default",
+            max_concurrent: 4,
+            speed_limit: 0,
+            post_action: { type: "none" },
+            is_default: true,
+            created_at: 1,
+            schedule: null,
+          },
+        ],
+      });
+    });
+
+    expect(textarea).toHaveValue("https://example.com/keep-me.bin");
   });
 });

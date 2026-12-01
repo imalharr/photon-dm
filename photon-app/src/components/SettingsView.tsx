@@ -74,13 +74,16 @@ export function SettingsView() {
     setErrorMsg(null);
     setStatusMsg(null);
     try {
+      const safeConns = Number.isFinite(draft.default_max_connections)
+        ? Math.max(1, Math.min(32, Math.floor(draft.default_max_connections)))
+        : 8;
+      const safeSpeed = Number.isFinite(speedKib)
+        ? Math.max(0, Math.round(speedKib * 1024))
+        : 0;
       const payload: AppSettings = {
         ...draft,
-        default_max_connections: Math.max(
-          1,
-          Math.min(32, draft.default_max_connections),
-        ),
-        global_speed_limit: Math.max(0, Math.round(speedKib * 1024)),
+        default_max_connections: safeConns,
+        global_speed_limit: safeSpeed,
         language: "en",
       };
       const saved = await api.updateSettings(payload);

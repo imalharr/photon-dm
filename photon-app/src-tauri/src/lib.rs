@@ -4,11 +4,13 @@ pub mod commands;
 pub mod events;
 pub mod state;
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use photon_core::{
-    AddDownloadRequest, CoreEvent, DownloadState, IpcStartOutcome, Manager, default_core_config,
-    default_data_dir, default_downloads_dir, default_socket_path, start_ipc_server,
+    AddDownloadRequest, CoreEvent, DownloadFilter, DownloadState, IpcStartOutcome, Manager,
+    default_core_config, default_data_dir, default_downloads_dir, default_socket_path,
+    start_ipc_server,
 };
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -104,6 +106,12 @@ fn spawn_event_bridge(app: AppHandle, manager: Manager, ui_settings: UiSettingsS
     tauri::async_runtime::spawn(async move {
         let mut rx = manager.subscribe();
         let mut batcher = EventBatcher::new();
+        let mut last_status: HashMap<String, DownloadState> = manager
+            .list(DownloadFilter::default())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|dl| (dl.id, dl.status))
+            .collect();
         let mut ticker = tokio::time::interval(EVENT_FLUSH_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -115,11 +123,12 @@ fn spawn_event_bridge(app: AppHandle, manager: Manager, ui_settings: UiSettingsS
                             show_and_focus_main_window(&app);
                         }
                         Ok(event) => {
-                            maybe_notify(&event, &ui_settings);
+                            maybe_notify(&event, &ui_settings, &mut last_status);
                             batcher.push(event);
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                            warn!(skipped, "UI event subscriber lagged; frontend will refresh on next update");
+                            warn!(skipped, "UI event subscriber lagged; requesting frontend resync");
+                            batcher.mark_resync();
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -136,38 +145,61 @@ fn spawn_event_bridge(app: AppHandle, manager: Manager, ui_settings: UiSettingsS
     });
 }
 
-fn maybe_notify(event: &CoreEvent, ui_settings: &UiSettingsStore) {
-    if !ui_settings.get().notifications_enabled {
-        return;
-    }
-    if let CoreEvent::DownloadUpdated { download } = event {
-        let name = download
-            .filename
-            .as_deref()
-            .unwrap_or(download.url.as_str());
-        match download.status {
-            DownloadState::Completed | DownloadState::Verified => {
-                send_desktop_notification("Download complete", name);
-            }
-            DownloadState::ChecksumMismatch => {
-                send_desktop_notification("Checksum mismatch", name);
-            }
-            DownloadState::Failed => {
-                let detail = download
-                    .error
-                    .as_deref()
-                    .map(|e| format!("{name}: {e}"))
-                    .unwrap_or_else(|| name.to_owned());
-                send_desktop_notification("Download failed", &detail);
-            }
-            _ => {}
+fn maybe_notify(
+    event: &CoreEvent,
+    ui_settings: &UiSettingsStore,
+    last_status: &mut HashMap<String, DownloadState>,
+) {
+    match event {
+        CoreEvent::DownloadAdded { download } => {
+            last_status.insert(download.id.clone(), download.status);
         }
+        CoreEvent::DownloadRemoved { id } => {
+            last_status.remove(id);
+        }
+        CoreEvent::DownloadUpdated { download } => {
+            let prev = last_status.insert(download.id.clone(), download.status);
+            if !ui_settings.get().notifications_enabled {
+                return;
+            }
+            let name = download
+                .filename
+                .as_deref()
+                .unwrap_or(download.url.as_str());
+            match download.status {
+                DownloadState::Completed | DownloadState::Verified => {
+                    let already_completed = matches!(
+                        prev,
+                        Some(DownloadState::Completed | DownloadState::Verified)
+                    );
+                    if !already_completed {
+                        send_desktop_notification("Download complete", name);
+                    }
+                }
+                DownloadState::ChecksumMismatch
+                    if prev != Some(DownloadState::ChecksumMismatch) =>
+                {
+                    send_desktop_notification("Checksum mismatch", name);
+                }
+                DownloadState::Failed if prev != Some(DownloadState::Failed) => {
+                    let detail = download
+                        .error
+                        .as_deref()
+                        .map(|e| format!("{name}: {e}"))
+                        .unwrap_or_else(|| name.to_owned());
+                    send_desktop_notification("Download failed", &detail);
+                }
+                _ => {}
+            }
+        }
+        _ => {}
     }
 }
 
 fn spawn_clipboard_watcher(app: AppHandle, ui_settings: UiSettingsStore) {
     tauri::async_runtime::spawn(async move {
         let mut last_seen: Option<String> = None;
+        let mut was_enabled = false;
         let mut ticker = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -175,12 +207,21 @@ fn spawn_clipboard_watcher(app: AppHandle, ui_settings: UiSettingsStore) {
             ticker.tick().await;
             if !ui_settings.get().clipboard_watcher {
                 last_seen = None;
+                was_enabled = false;
                 continue;
             }
             let Ok(text) = app.clipboard().read_text() else {
+                was_enabled = true;
                 continue;
             };
             let trimmed = text.trim();
+            if !was_enabled {
+                was_enabled = true;
+                if !trimmed.is_empty() {
+                    last_seen = Some(trimmed.to_owned());
+                }
+                continue;
+            }
             if trimmed.is_empty() || last_seen.as_deref() == Some(trimmed) {
                 continue;
             }
@@ -208,18 +249,25 @@ pub fn run(initial_urls: Vec<String>) {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(move |app| {
-            let core_cfg = default_core_config();
+            let mut core_cfg = default_core_config();
+            core_cfg.downloads_dir = ui_settings.get().default_download_dir;
             let manager = tauri::async_runtime::block_on(async move { Manager::new(core_cfg) })
                 .map_err(|err| std::io::Error::other(format!("init photon-core: {err}")))?;
 
+            let tray_ok = match setup_tray(app) {
+                Ok(()) => true,
+                Err(err) => {
+                    warn!(%err, "system tray initialization failed; continuing without tray");
+                    false
+                }
+            };
+
             let state = AppState::new(manager.clone(), ui_settings.clone());
+            state.set_tray_available(tray_ok);
             app.manage(state);
 
-            if let Err(err) = setup_tray(app) {
-                warn!(%err, "system tray initialization failed; continuing without tray");
-            }
-
-            if ui_settings.get().start_minimized_to_tray
+            if tray_ok
+                && ui_settings.get().start_minimized_to_tray
                 && let Some(window) = app.get_webview_window("main")
             {
                 let _ = window.hide();
@@ -258,7 +306,7 @@ pub fn run(initial_urls: Vec<String>) {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.app_handle().state::<AppState>();
-                if state.ui_settings.get().close_to_tray {
+                if state.is_tray_available() && state.ui_settings.get().close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();
                 } else {

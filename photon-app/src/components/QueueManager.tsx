@@ -38,29 +38,34 @@ export function QueueManager() {
   const [startTime, setStartTime] = useState("23:00");
   const [stopTime, setStopTime] = useState("06:00");
 
+  const selectedQueueId = selected?.id;
+
   useEffect(() => {
-    if (!selected) return;
-    setSelectedId(selected.id);
-    setName(selected.name);
-    setMaxConcurrent(selected.max_concurrent);
-    setSpeedKib(Math.round(selected.speed_limit / 1024));
-    setPostType(selected.post_action.type);
+    const current = useAppStore
+      .getState()
+      .queues.find((q) => q.id === selectedQueueId);
+    if (!current) return;
+    setSelectedId(current.id);
+    setName(current.name);
+    setMaxConcurrent(current.max_concurrent);
+    setSpeedKib(Math.round(current.speed_limit / 1024));
+    setPostType(current.post_action.type);
     setPostCommand(
-      selected.post_action.type === "run_command" ? selected.post_action.command : "",
+      current.post_action.type === "run_command" ? current.post_action.command : "",
     );
 
-    if (selected.schedule) {
-      setSchedEnabled(selected.schedule.enabled);
-      setDaysMask(selected.schedule.days_mask);
-      setStartTime(formatMinutesToHHMM(selected.schedule.start_minute));
-      setStopTime(formatMinutesToHHMM(selected.schedule.stop_minute));
+    if (current.schedule) {
+      setSchedEnabled(current.schedule.enabled);
+      setDaysMask(current.schedule.days_mask);
+      setStartTime(formatMinutesToHHMM(current.schedule.start_minute));
+      setStopTime(formatMinutesToHHMM(current.schedule.stop_minute));
     } else {
       setSchedEnabled(false);
       setDaysMask(0b0111_1111);
       setStartTime("23:00");
       setStopTime("06:00");
     }
-  }, [selected]);
+  }, [selectedQueueId]);
 
   const buildPostAction = (): PostAction => {
     switch (postType) {
@@ -103,11 +108,17 @@ export function QueueManager() {
     setErrorMsg(null);
     setStatusMsg(null);
     try {
+      const safeConcurrent = Number.isFinite(maxConcurrent)
+        ? Math.max(1, Math.min(32, Math.floor(maxConcurrent)))
+        : selected.max_concurrent;
+      const safeSpeed = Number.isFinite(speedKib)
+        ? Math.max(0, Math.round(speedKib * 1024))
+        : selected.speed_limit;
       await api.updateQueue({
         id: selected.id,
         name: selected.is_default ? undefined : name.trim(),
-        max_concurrent: Math.max(1, maxConcurrent),
-        speed_limit: Math.max(0, Math.round(speedKib * 1024)),
+        max_concurrent: safeConcurrent,
+        speed_limit: safeSpeed,
         post_action: buildPostAction(),
       });
       if (schedEnabled) {

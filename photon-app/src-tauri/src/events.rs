@@ -32,6 +32,9 @@ pub struct CoreEventBatch {
     pub progress: Vec<ProgressSnapshot>,
     /// Discrete state-change events in arrival order.
     pub events: Vec<CoreEvent>,
+    /// Set to `true` when the broadcast receiver lagged and the UI should perform a full refresh.
+    #[serde(default)]
+    pub resync: bool,
 }
 
 /// Buffers `CoreEvent`s between flush ticks, coalescing repeated `DownloadProgress` updates per ID.
@@ -39,6 +42,7 @@ pub struct CoreEventBatch {
 pub struct EventBatcher {
     progress_by_id: HashMap<String, ProgressSnapshot>,
     discrete: Vec<CoreEvent>,
+    resync_required: bool,
 }
 
 impl EventBatcher {
@@ -46,6 +50,11 @@ impl EventBatcher {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Flags that the next emitted batch must instruct the frontend to resync full state.
+    pub fn mark_resync(&mut self) {
+        self.resync_required = true;
     }
 
     /// Adds a [`CoreEvent`] into the pending batch.
@@ -76,16 +85,29 @@ impl EventBatcher {
             CoreEvent::FocusRequested => {
                 // Handled immediately by the window manager loop, not forwarded as a data event.
             }
+            CoreEvent::DownloadRemoved { id } => {
+                self.progress_by_id.remove(&id);
+                self.discrete.push(CoreEvent::DownloadRemoved { id });
+            }
+            CoreEvent::DownloadUpdated { download } => {
+                if !matches!(
+                    download.status,
+                    DownloadState::Downloading | DownloadState::Probing
+                ) {
+                    self.progress_by_id.remove(&download.id);
+                }
+                self.discrete.push(CoreEvent::DownloadUpdated { download });
+            }
             other => {
                 self.discrete.push(other);
             }
         }
     }
 
-    /// Returns `true` if no events are buffered.
+    /// Returns `true` if no events or resync flags are buffered.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.progress_by_id.is_empty() && self.discrete.is_empty()
+        self.progress_by_id.is_empty() && self.discrete.is_empty() && !self.resync_required
     }
 
     /// Drains the buffered events into a [`CoreEventBatch`], returning `None` if empty.
@@ -95,7 +117,12 @@ impl EventBatcher {
         }
         let progress = self.progress_by_id.drain().map(|(_, v)| v).collect();
         let events = std::mem::take(&mut self.discrete);
-        Some(CoreEventBatch { progress, events })
+        let resync = std::mem::take(&mut self.resync_required);
+        Some(CoreEventBatch {
+            progress,
+            events,
+            resync,
+        })
     }
 }
 
@@ -150,6 +177,70 @@ mod tests {
         assert_eq!(batch.progress[0].bytes_done, 400);
         assert_eq!(batch.progress[0].segments.len(), 1);
         assert_eq!(batch.events.len(), 1);
+        assert!(!batch.resync);
         assert!(batcher.take_batch().is_none());
+    }
+
+    #[test]
+    fn batcher_drops_stale_progress_when_download_completes_or_is_removed() {
+        use photon_core::{Category, DownloadRecord};
+        use std::path::PathBuf;
+
+        let mut batcher = EventBatcher::new();
+        batcher.push(CoreEvent::DownloadProgress {
+            id: "dl-1".to_owned(),
+            bytes_done: 900,
+            total: Some(1000),
+            speed_bps: 5000.0,
+            active_connections: 4,
+            status: DownloadState::Downloading,
+            segments: Vec::new(),
+        });
+        batcher.push(CoreEvent::DownloadProgress {
+            id: "dl-2".to_owned(),
+            bytes_done: 500,
+            total: Some(1000),
+            speed_bps: 2000.0,
+            active_connections: 2,
+            status: DownloadState::Downloading,
+            segments: Vec::new(),
+        });
+
+        batcher.push(CoreEvent::DownloadUpdated {
+            download: DownloadRecord {
+                id: "dl-1".to_owned(),
+                url: "https://example.com/a.bin".to_owned(),
+                final_url: None,
+                filename: Some("a.bin".to_owned()),
+                dir: PathBuf::from("/tmp"),
+                size: Some(1000),
+                bytes_done: 1000,
+                status: DownloadState::Completed,
+                error: None,
+                created_at: 1,
+                finished_at: Some(2),
+                queue_id: "default".to_owned(),
+                category: Category::Other,
+                referrer: None,
+                cookies_ref: None,
+                had_cookies: false,
+                headers: Vec::new(),
+                user_agent: None,
+                checksum_expected: None,
+                checksum_actual: None,
+                priority: 0,
+                position: 0,
+                file_missing: false,
+            },
+        });
+        batcher.push(CoreEvent::DownloadRemoved {
+            id: "dl-2".to_owned(),
+        });
+        batcher.mark_resync();
+
+        let batch = batcher.take_batch().expect("batch");
+        assert!(batch.progress.is_empty());
+        assert_eq!(batch.events.len(), 2);
+        assert!(batch.resync);
     }
 }

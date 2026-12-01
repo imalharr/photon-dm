@@ -35,17 +35,19 @@ export function AddDownloadDialog() {
 
   useEffect(() => {
     if (!isOpen) return;
+    const { queues: currentQueues, settings: currentSettings } =
+      useAppStore.getState();
     setUrlsText(initialUrls);
-    setFolder(settings?.default_download_dir ?? "");
-    setQueueId(queues[0]?.id ?? "default");
+    setFolder("");
+    setQueueId(currentQueues[0]?.id ?? "default");
     setCategory("auto");
-    setConnections(settings?.default_max_connections ?? 8);
+    setConnections(currentSettings?.default_max_connections ?? 8);
     setHeadersText("");
     setChecksum("");
     setStartPaused(false);
     setProbeResults([]);
     setFormError(null);
-  }, [isOpen, initialUrls, settings, queues]);
+  }, [isOpen, initialUrls]);
 
   const parsed = useMemo(() => parseUrlLines(urlsText), [urlsText]);
 
@@ -70,7 +72,9 @@ export function AddDownloadDialog() {
   };
 
   const handleBrowse = async () => {
-    const picked = await api.pickDirectory(folder || undefined);
+    const picked = await api.pickDirectory(
+      folder || settings?.default_download_dir || undefined,
+    );
     if (picked) setFolder(picked);
   };
 
@@ -97,7 +101,9 @@ export function AddDownloadDialog() {
           headers,
           checksum_expected:
             parsed.valid.length === 1 && checksum.trim() ? checksum.trim() : null,
-          max_connections: Math.max(1, Math.min(32, connections)),
+          max_connections: Number.isFinite(connections)
+            ? Math.max(1, Math.min(32, Math.floor(connections)))
+            : (settings?.default_max_connections ?? 8),
           start_paused: startPaused,
         };
       });
