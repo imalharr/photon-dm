@@ -13,6 +13,7 @@ use tokio::task::spawn_blocking;
 use url::Url;
 
 use crate::DownloadConfig;
+use crate::coordinator::SegmentCoordinator;
 use crate::error::DownloadError;
 use crate::plan::DownloadPlan;
 use crate::probe::ProbeResult;
@@ -555,20 +556,30 @@ pub(crate) struct CheckpointTracker {
     sidecar_path: PathBuf,
     state: Arc<Mutex<SidecarState>>,
     written: Arc<Vec<AtomicU64>>,
-    last_persisted: Arc<Mutex<Vec<u64>>>,
+    coordinator: Option<SegmentCoordinator>,
+    last_persisted: Arc<Mutex<Vec<SidecarSegment>>>,
     checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CheckpointTracker {
-    /// Creates a new tracker initialized from `state`.
-    pub(crate) fn new(sidecar_path: PathBuf, state: SidecarState) -> Self {
-        let initial_offsets: Vec<u64> = state.segments.iter().map(|s| s.written_up_to).collect();
-        let written: Vec<AtomicU64> = initial_offsets.iter().map(|&v| AtomicU64::new(v)).collect();
+    /// Creates a new tracker optionally backed by a dynamic [`SegmentCoordinator`].
+    pub(crate) fn with_coordinator(
+        sidecar_path: PathBuf,
+        state: SidecarState,
+        coordinator: Option<SegmentCoordinator>,
+    ) -> Self {
+        let initial_segments = state.segments.clone();
+        let written: Vec<AtomicU64> = state
+            .segments
+            .iter()
+            .map(|s| AtomicU64::new(s.written_up_to))
+            .collect();
         Self {
             sidecar_path,
             state: Arc::new(Mutex::new(state)),
             written: Arc::new(written),
-            last_persisted: Arc::new(Mutex::new(initial_offsets)),
+            coordinator,
+            last_persisted: Arc::new(Mutex::new(initial_segments)),
             checkpoint_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -580,10 +591,29 @@ impl CheckpointTracker {
         }
     }
 
+    fn snapshot_segments(&self) -> Vec<SidecarSegment> {
+        if let Some(coord) = &self.coordinator {
+            return coord.snapshot_sidecar_segments();
+        }
+        let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .segments
+            .iter()
+            .enumerate()
+            .map(|(idx, seg)| {
+                let mut cloned = seg.clone();
+                if let Some(slot) = self.written.get(idx) {
+                    cloned.written_up_to = slot.load(Ordering::Acquire);
+                }
+                cloned
+            })
+            .collect()
+    }
+
     /// Persists a crash-safe checkpoint:
     /// 1. Acquire the checkpoint serialization lock.
-    /// 2. Snapshot current `written_up_to` offsets.
-    /// 3. If `!force` and no offset changed since the last checkpoint, do nothing.
+    /// 2. Snapshot current segment bounds and `written_up_to` offsets.
+    /// 3. If `!force` and no segment changed since the last checkpoint, do nothing.
     /// 4. Call `writer.sync_data().await` so every byte up to the snapshot is on disk.
     /// 5. Atomically write the updated sidecar JSON and fsync the directory.
     pub(crate) async fn checkpoint(
@@ -593,11 +623,7 @@ impl CheckpointTracker {
     ) -> Result<bool, DownloadError> {
         let _guard = self.checkpoint_lock.lock().await;
 
-        let snapshot: Vec<u64> = self
-            .written
-            .iter()
-            .map(|a| a.load(Ordering::Acquire))
-            .collect();
+        let snapshot = self.snapshot_segments();
 
         if !force {
             let last = self
@@ -614,9 +640,7 @@ impl CheckpointTracker {
 
         let updated_state = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            for (seg, &offset) in guard.segments.iter_mut().zip(snapshot.iter()) {
-                seg.written_up_to = offset;
-            }
+            guard.segments = snapshot.clone();
             guard.updated_at = unix_timestamp_secs();
             guard.clone()
         };

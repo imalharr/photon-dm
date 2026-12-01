@@ -17,7 +17,10 @@
 //! # }
 //! ```
 
+pub(crate) mod coordinator;
 pub mod error;
+pub mod host_limits;
+pub mod limiter;
 pub mod plan;
 pub mod probe;
 pub mod progress;
@@ -35,7 +38,13 @@ use tokio::task::{JoinHandle, JoinSet};
 use tracing::{debug, error, info, warn};
 use url::Url;
 
+pub use crate::coordinator::DEFAULT_SLOW_CONNECTION_THRESHOLD;
 pub use crate::error::DownloadError;
+pub use crate::host_limits::{
+    HOST_LIMITS_VERSION, HostLimitEntry, HostLimitStore, default_host_limits_path,
+    host_key_from_url,
+};
+pub use crate::limiter::SpeedLimiter;
 pub use crate::plan::{DownloadPlan, SegmentSpec};
 pub use crate::probe::ProbeResult;
 pub use crate::progress::{DownloadStatus, ProgressEvent, SegmentProgress, SegmentState};
@@ -44,10 +53,14 @@ pub use crate::sidecar::{
     final_path_from_part, inspect_part, sidecar_path,
 };
 
+use crate::coordinator::SegmentCoordinator;
+use crate::limiter::CompositeLimiter;
 use crate::plan::build_plan;
 use crate::probe::{part_path, probe_url, resolve_unique_path, sanitize_filename};
 use crate::progress::ProgressTracker;
-use crate::segment::{ControlSignal, ResumeValidators, run_segment, run_single};
+use crate::segment::{
+    ControlSignal, ResumeValidators, SegmentRunOutcome, run_dynamic_segment, run_single,
+};
 use crate::sidecar::{
     CheckpointTracker, clamp_segments_to_file_len, load_sidecar, remove_sidecar_files,
 };
@@ -83,6 +96,16 @@ pub struct DownloadConfig {
     pub timeout: Duration,
     /// Directory where downloaded files and temporary `.part` files are stored.
     pub output_dir: PathBuf,
+    /// Default per-download speed cap in bytes per second (`0` means unlimited).
+    pub speed_limit: u64,
+    /// Global speed cap in bytes per second shared by all downloads on a [`Downloader`] (`0` means unlimited).
+    pub global_speed_limit: u64,
+    /// Optional path override for the learned per-host connection limits JSON file.
+    /// When `None`, uses `$XDG_DATA_HOME/photon/host_limits.json` or `~/.local/share/photon/host_limits.json`.
+    pub host_limits_path: Option<PathBuf>,
+    /// Duration a connection must remain far below median speed before work-stealing treats it
+    /// as slow (default: 10 seconds).
+    pub slow_connection_threshold: Duration,
 }
 
 impl Default for DownloadConfig {
@@ -94,15 +117,22 @@ impl Default for DownloadConfig {
             extra_headers: Vec::new(),
             timeout: DEFAULT_TIMEOUT,
             output_dir: PathBuf::from("."),
+            speed_limit: 0,
+            global_speed_limit: 0,
+            host_limits_path: None,
+            slow_connection_threshold: DEFAULT_SLOW_CONNECTION_THRESHOLD,
         }
     }
 }
 
-/// Reusable HTTP(S) download engine configured with a shared connection pool.
+/// Reusable HTTP(S) download engine configured with a shared connection pool,
+/// global speed limiter, and persistent per-host connection limit store.
 #[derive(Clone, Debug)]
 pub struct Downloader {
     client: Client,
     config: DownloadConfig,
+    global_limiter: SpeedLimiter,
+    host_limits: HostLimitStore,
 }
 
 impl Downloader {
@@ -122,6 +152,11 @@ impl Downloader {
         if config.timeout.is_zero() {
             return Err(DownloadError::InvalidConfig(
                 "timeout must be greater than zero".to_owned(),
+            ));
+        }
+        if config.slow_connection_threshold.is_zero() {
+            return Err(DownloadError::InvalidConfig(
+                "slow_connection_threshold must be greater than zero".to_owned(),
             ));
         }
 
@@ -150,7 +185,49 @@ impl Downloader {
             .redirect(reqwest::redirect::Policy::limited(10))
             .build()?;
 
-        Ok(Self { client, config })
+        let global_limiter = SpeedLimiter::new(config.global_speed_limit);
+        let host_limits = HostLimitStore::open(config.host_limits_path.clone());
+
+        Ok(Self {
+            client,
+            config,
+            global_limiter,
+            host_limits,
+        })
+    }
+
+    /// Updates the global speed cap shared across all downloads started by this [`Downloader`]
+    /// (`0` means unlimited).
+    pub fn set_global_speed_limit(&self, bytes_per_sec: u64) {
+        self.global_limiter.set_rate(bytes_per_sec);
+    }
+
+    /// Returns the current global speed cap in bytes per second (`0` means unlimited).
+    #[must_use]
+    pub fn global_speed_limit(&self) -> u64 {
+        self.global_limiter.rate()
+    }
+
+    /// Returns the learned concurrent connection limit for `host`, if recorded.
+    #[must_use]
+    pub fn host_limit(&self, host: &str) -> Option<usize> {
+        self.host_limits.get(host)
+    }
+
+    /// Returns a reference to the backing [`HostLimitStore`].
+    #[must_use]
+    pub fn host_limits(&self) -> &HostLimitStore {
+        &self.host_limits
+    }
+
+    /// Clears the learned connection limit for `host`. Returns `true` if an entry existed.
+    pub fn clear_host_limit(&self, host: &str) -> Result<bool, DownloadError> {
+        self.host_limits.clear_host(host)
+    }
+
+    /// Clears all learned per-host connection limits.
+    pub fn clear_all_host_limits(&self) -> Result<(), DownloadError> {
+        self.host_limits.clear_all()
     }
 
     /// Starts downloading `url` on the active Tokio runtime and returns a [`DownloadHandle`].
@@ -162,18 +239,32 @@ impl Downloader {
         let raw_url = url.into();
         let (tracker, progress_rx) = ProgressTracker::new();
         let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
+        let download_limiter = SpeedLimiter::new(self.config.speed_limit);
+        let limiter = CompositeLimiter::new(download_limiter.clone(), self.global_limiter.clone());
 
         let client = self.client.clone();
         let config = self.config.clone();
+        let host_limits = self.host_limits.clone();
 
-        let join_handle =
-            tokio::spawn(
-                async move { run_download(client, config, raw_url, tracker, ctrl_rx).await },
-            );
+        let join_handle = tokio::spawn(async move {
+            run_download(
+                client,
+                config,
+                raw_url,
+                tracker,
+                host_limits,
+                limiter,
+                ctrl_rx,
+            )
+            .await
+        });
 
         DownloadHandle {
             progress_rx,
-            controller: DownloadController { ctrl_tx },
+            controller: DownloadController {
+                ctrl_tx,
+                speed_limiter: download_limiter,
+            },
             join_handle,
         }
     }
@@ -184,18 +275,32 @@ impl Downloader {
         let part_file = part_file.as_ref().to_path_buf();
         let (tracker, progress_rx) = ProgressTracker::new();
         let (ctrl_tx, ctrl_rx) = watch::channel(ControlSignal::Run);
+        let download_limiter = SpeedLimiter::new(self.config.speed_limit);
+        let limiter = CompositeLimiter::new(download_limiter.clone(), self.global_limiter.clone());
 
         let client = self.client.clone();
         let config = self.config.clone();
+        let host_limits = self.host_limits.clone();
 
-        let join_handle =
-            tokio::spawn(
-                async move { run_resume(client, config, part_file, tracker, ctrl_rx).await },
-            );
+        let join_handle = tokio::spawn(async move {
+            run_resume(
+                client,
+                config,
+                part_file,
+                tracker,
+                host_limits,
+                limiter,
+                ctrl_rx,
+            )
+            .await
+        });
 
         DownloadHandle {
             progress_rx,
-            controller: DownloadController { ctrl_tx },
+            controller: DownloadController {
+                ctrl_tx,
+                speed_limiter: download_limiter,
+            },
             join_handle,
         }
     }
@@ -207,11 +312,12 @@ impl Downloader {
     }
 }
 
-/// Cloneable control handle for pausing or cancelling an in-flight download
-/// even after [`DownloadHandle::await_finish`] has been invoked.
+/// Cloneable control handle for pausing, cancelling, or adjusting the speed limit of an
+/// in-flight download even after [`DownloadHandle::await_finish`] has been invoked.
 #[derive(Clone, Debug)]
 pub struct DownloadController {
     ctrl_tx: watch::Sender<ControlSignal>,
+    speed_limiter: SpeedLimiter,
 }
 
 impl DownloadController {
@@ -238,6 +344,17 @@ impl DownloadController {
             }
         });
     }
+
+    /// Updates the per-download speed cap in bytes per second (`0` means unlimited) while running.
+    pub fn set_speed_limit(&self, bytes_per_sec: u64) {
+        self.speed_limiter.set_rate(bytes_per_sec);
+    }
+
+    /// Returns the current per-download speed cap in bytes per second (`0` means unlimited).
+    #[must_use]
+    pub fn speed_limit(&self) -> u64 {
+        self.speed_limiter.rate()
+    }
 }
 
 /// Handle to an in-flight download, providing progress observation and lifecycle control.
@@ -254,7 +371,7 @@ impl DownloadHandle {
         self.progress_rx.clone()
     }
 
-    /// Returns a cloneable [`DownloadController`] for pausing or cancelling from another task.
+    /// Returns a cloneable [`DownloadController`] for pausing, cancelling, or changing speed limits.
     #[must_use]
     pub fn controller(&self) -> DownloadController {
         self.controller.clone()
@@ -270,6 +387,17 @@ impl DownloadHandle {
         self.controller.cancel();
     }
 
+    /// Updates the per-download speed cap in bytes per second (`0` means unlimited) while running.
+    pub fn set_speed_limit(&self, bytes_per_sec: u64) {
+        self.controller.set_speed_limit(bytes_per_sec);
+    }
+
+    /// Returns the current per-download speed cap in bytes per second (`0` means unlimited).
+    #[must_use]
+    pub fn speed_limit(&self) -> u64 {
+        self.controller.speed_limit()
+    }
+
     /// Waits for all download tasks to finish and returns the final output file path.
     pub async fn await_finish(self) -> Result<PathBuf, DownloadError> {
         self.join_handle
@@ -283,11 +411,14 @@ enum TransferOutcome {
     RestartRequired { reason: String },
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_download(
     client: Client,
     config: DownloadConfig,
     raw_url: String,
     tracker: ProgressTracker,
+    host_limits: HostLimitStore,
+    limiter: CompositeLimiter,
     mut ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<PathBuf, DownloadError> {
     let parsed_url = match parse_http_url(&raw_url) {
@@ -339,6 +470,8 @@ async fn run_download(
                     sidecar,
                     probe,
                     tracker,
+                    host_limits,
+                    limiter,
                     ctrl_rx,
                 )
                 .await;
@@ -358,21 +491,45 @@ async fn run_download(
                 );
                 discard_part_and_sidecar(&base_part, &base_sidecar).await;
                 tracker.emit_restarted(corrupt_reason);
-                return run_fresh_at(client, config, raw_url, probe, base_final, tracker, ctrl_rx)
-                    .await;
+                return run_fresh_at(
+                    client,
+                    config,
+                    raw_url,
+                    probe,
+                    base_final,
+                    tracker,
+                    host_limits,
+                    limiter,
+                    ctrl_rx,
+                )
+                .await;
             }
         }
     }
 
     let final_path = resolve_unique_path(&config.output_dir, &probe.filename);
-    run_fresh_at(client, config, raw_url, probe, final_path, tracker, ctrl_rx).await
+    run_fresh_at(
+        client,
+        config,
+        raw_url,
+        probe,
+        final_path,
+        tracker,
+        host_limits,
+        limiter,
+        ctrl_rx,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_resume(
     client: Client,
     config: DownloadConfig,
     temp_path: PathBuf,
     tracker: ProgressTracker,
+    host_limits: HostLimitStore,
+    limiter: CompositeLimiter,
     mut ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<PathBuf, DownloadError> {
     let Some(final_path) = final_path_from_part(&temp_path) else {
@@ -442,6 +599,8 @@ async fn run_resume(
         sidecar,
         probe,
         tracker,
+        host_limits,
+        limiter,
         ctrl_rx,
     )
     .await
@@ -459,6 +618,8 @@ async fn resume_or_restart_at(
     mut sidecar: SidecarState,
     probe: ProbeResult,
     tracker: ProgressTracker,
+    host_limits: HostLimitStore,
+    limiter: CompositeLimiter,
     mut ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<PathBuf, DownloadError> {
     let actual_len = match tokio::fs::metadata(&temp_path).await {
@@ -467,8 +628,18 @@ async fn resume_or_restart_at(
             let reason = format!("part file unreadable: {err}");
             discard_part_and_sidecar(&temp_path, &sidecar_file).await;
             tracker.emit_restarted(reason);
-            return run_fresh_at(client, config, raw_url, probe, final_path, tracker, ctrl_rx)
-                .await;
+            return run_fresh_at(
+                client,
+                config,
+                raw_url,
+                probe,
+                final_path,
+                tracker,
+                host_limits,
+                limiter,
+                ctrl_rx,
+            )
+            .await;
         }
     };
 
@@ -480,7 +651,18 @@ async fn resume_or_restart_at(
         warn!(%reason, "discarding oversized part file and restarting");
         discard_part_and_sidecar(&temp_path, &sidecar_file).await;
         tracker.emit_restarted(reason);
-        return run_fresh_at(client, config, raw_url, probe, final_path, tracker, ctrl_rx).await;
+        return run_fresh_at(
+            client,
+            config,
+            raw_url,
+            probe,
+            final_path,
+            tracker,
+            host_limits,
+            limiter,
+            ctrl_rx,
+        )
+        .await;
     }
 
     if clamp_segments_to_file_len(&mut sidecar.segments, actual_len) {
@@ -495,7 +677,18 @@ async fn resume_or_restart_at(
         warn!(%reason, "remote resource changed; discarding partial download and restarting");
         discard_part_and_sidecar(&temp_path, &sidecar_file).await;
         tracker.emit_restarted(reason);
-        return run_fresh_at(client, config, raw_url, probe, final_path, tracker, ctrl_rx).await;
+        return run_fresh_at(
+            client,
+            config,
+            raw_url,
+            probe,
+            final_path,
+            tracker,
+            host_limits,
+            limiter,
+            ctrl_rx,
+        )
+        .await;
     }
 
     // Update final_url in case of redirect changes that still serve the identical resource.
@@ -521,6 +714,8 @@ async fn resume_or_restart_at(
         }
     };
 
+    let effective_max_conns = effective_max_connections(&config, &host_limits, &probe.final_url);
+
     match execute_transfer(
         client.clone(),
         probe.final_url,
@@ -528,8 +723,13 @@ async fn resume_or_restart_at(
         sidecar_file.clone(),
         sidecar,
         true,
+        effective_max_conns,
+        config.min_segment_size,
+        config.slow_connection_threshold,
         writer,
         tracker.clone(),
+        host_limits.clone(),
+        limiter.clone(),
         ctrl_rx.clone(),
     )
     .await?
@@ -560,6 +760,8 @@ async fn resume_or_restart_at(
                 fresh_probe,
                 final_path,
                 tracker,
+                host_limits,
+                limiter,
                 ctrl_rx,
             )
             .await
@@ -567,6 +769,7 @@ async fn resume_or_restart_at(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_fresh_at(
     client: Client,
     config: DownloadConfig,
@@ -574,9 +777,12 @@ async fn run_fresh_at(
     probe: ProbeResult,
     final_path: PathBuf,
     tracker: ProgressTracker,
+    host_limits: HostLimitStore,
+    limiter: CompositeLimiter,
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<PathBuf, DownloadError> {
-    let plan = build_plan(&probe, config.max_connections, config.min_segment_size);
+    let effective_max_conns = effective_max_connections(&config, &host_limits, &probe.final_url);
+    let plan = build_plan(&probe, effective_max_conns, config.min_segment_size);
     let temp_path = part_path(&final_path);
     let sidecar_file = sidecar_path(&temp_path);
     let resolved_name = display_filename(&final_path, &probe.filename);
@@ -584,6 +790,7 @@ async fn run_fresh_at(
     info!(
         url = %probe.final_url,
         dest = %final_path.display(),
+        effective_max_conns,
         ?plan,
         "starting download"
     );
@@ -612,8 +819,13 @@ async fn run_fresh_at(
         sidecar_file,
         sidecar_state,
         false,
+        effective_max_conns,
+        config.min_segment_size,
+        config.slow_connection_threshold,
         writer,
         tracker.clone(),
+        host_limits,
+        limiter,
         ctrl_rx,
     )
     .await?
@@ -626,6 +838,17 @@ async fn run_fresh_at(
     }
 }
 
+fn effective_max_connections(
+    config: &DownloadConfig,
+    host_limits: &HostLimitStore,
+    url: &Url,
+) -> usize {
+    match host_limits.get_for_url(url) {
+        Some(learned) => config.max_connections.min(learned).max(1),
+        None => config.max_connections.max(1),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_transfer(
     client: Client,
@@ -634,11 +857,46 @@ async fn execute_transfer(
     sidecar_file: PathBuf,
     sidecar_state: SidecarState,
     is_resuming: bool,
+    effective_max_conns: usize,
+    min_segment_size: u64,
+    slow_threshold: Duration,
     writer: PartWriter,
     tracker: ProgressTracker,
+    host_limits: HostLimitStore,
+    limiter: CompositeLimiter,
     user_ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<TransferOutcome, DownloadError> {
-    let checkpoint = CheckpointTracker::new(sidecar_file, sidecar_state.clone());
+    let is_segmented = sidecar_state.segments.len() > 1;
+    let total_size = sidecar_state.total_size.unwrap_or(0);
+
+    let (coordinator, worker_count) = if is_segmented {
+        let incomplete_count = sidecar_state
+            .segments
+            .iter()
+            .filter(|s| !s.is_complete())
+            .count();
+        let workers = if incomplete_count == 0 {
+            0
+        } else {
+            effective_max_conns.max(1)
+        };
+        let coord = SegmentCoordinator::new(
+            sidecar_state.segments.clone(),
+            total_size,
+            min_segment_size,
+            workers.max(1),
+            slow_threshold,
+        )?;
+        (Some(coord), workers)
+    } else {
+        (None, 1)
+    };
+
+    let checkpoint = CheckpointTracker::with_coordinator(
+        sidecar_file,
+        sidecar_state.clone(),
+        coordinator.clone(),
+    );
 
     // Persist the initial sidecar (or updated clamped state) immediately before starting workers.
     if let Err(err) = checkpoint.checkpoint(&writer, true).await {
@@ -652,6 +910,7 @@ async fn execute_transfer(
     let (bridge_stop_tx, mut bridge_stop_rx) = oneshot::channel::<()>();
     let bridge_tx = attempt_ctrl_tx.clone();
     let mut bridge_user_rx = user_ctrl_rx.clone();
+    let bridge_coord = coordinator.clone();
     let bridge_handle = tokio::spawn(async move {
         loop {
             tokio::select! {
@@ -663,16 +922,20 @@ async fn execute_transfer(
                     let sig = *bridge_user_rx.borrow();
                     if matches!(sig, ControlSignal::Pause | ControlSignal::Cancel) {
                         let _ = bridge_tx.send(sig);
+                        if let Some(c) = &bridge_coord {
+                            c.notify_all();
+                        }
                     }
                 }
             }
         }
     });
 
-    // Periodic crash-safe checkpointer (~1 second cadence, never per chunk).
+    // Periodic crash-safe checkpointer + slow-connection detector (~1 second cadence, never per chunk).
     let (ckpt_stop_tx, mut ckpt_stop_rx) = oneshot::channel::<()>();
     let ckpt_tracker = checkpoint.clone();
     let ckpt_writer = writer.clone();
+    let ckpt_coord = coordinator.clone();
     let ckpt_handle = tokio::spawn(async move {
         let mut ticker = tokio::time::interval(CHECKPOINT_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -681,6 +944,9 @@ async fn execute_transfer(
             tokio::select! {
                 _ = &mut ckpt_stop_rx => break,
                 _ = ticker.tick() => {
+                    if let Some(coord) = &ckpt_coord {
+                        coord.tick_slow_detection();
+                    }
                     if let Err(err) = ckpt_tracker.checkpoint(&ckpt_writer, false).await {
                         warn!(error = %err, "periodic checkpoint failed");
                     }
@@ -700,17 +966,17 @@ async fn execute_transfer(
         is_resuming,
     };
 
-    let transfer_result = if sidecar_state.segments.len() > 1 {
-        let total_size = sidecar_state.total_size.unwrap_or(0);
+    let transfer_result = if let Some(coord) = coordinator.clone() {
         execute_segmented(
             client,
-            url,
+            url.clone(),
             total_size,
-            sidecar_state.segments,
+            worker_count,
+            coord,
             validators,
             writer.clone(),
             tracker.clone(),
-            checkpoint.clone(),
+            limiter,
             attempt_ctrl_tx,
             attempt_ctrl_rx.clone(),
         )
@@ -722,7 +988,7 @@ async fn execute_transfer(
             .map_or(0, |s| s.written_up_to);
         run_single(
             client,
-            url,
+            url.clone(),
             sidecar_state.total_size,
             sidecar_state.accept_ranges,
             initial_written,
@@ -730,6 +996,7 @@ async fn execute_transfer(
             writer.clone(),
             tracker.clone(),
             checkpoint.clone(),
+            limiter,
             attempt_ctrl_rx.clone(),
         )
         .await
@@ -740,6 +1007,14 @@ async fn execute_transfer(
     let _ = ckpt_handle.await;
     let _ = bridge_stop_tx.send(());
     let _ = bridge_handle.await;
+
+    // Persist any learned per-host connection limit discovered during this transfer.
+    if let Some(coord) = &coordinator
+        && let Some(learned) = coord.learned_limit()
+        && let Err(err) = host_limits.record_for_url(&url, learned)
+    {
+        warn!(error = %err, learned, "failed to persist learned host connection limit");
+    }
 
     // Re-check user control signal in case cancel/pause arrived right as the transfer ended.
     let final_result = match transfer_result {
@@ -819,63 +1094,62 @@ async fn execute_segmented(
     client: Client,
     url: Url,
     total_size: u64,
-    segments: Vec<SidecarSegment>,
+    worker_count: usize,
+    coordinator: SegmentCoordinator,
     validators: ResumeValidators,
     writer: PartWriter,
     tracker: ProgressTracker,
-    checkpoint: CheckpointTracker,
+    limiter: CompositeLimiter,
     ctrl_tx: watch::Sender<ControlSignal>,
     ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<u64, DownloadError> {
     let mut join_set = JoinSet::new();
 
-    for seg in segments {
-        let Some(end) = seg.end else {
-            return Err(DownloadError::Internal(format!(
-                "segmented download missing end offset for segment {}",
-                seg.id
-            )));
-        };
-        let spec = SegmentSpec {
-            id: seg.id,
-            start: seg.start,
-            end,
-        };
-        let initial_written = seg.written_up_to;
-
+    for _ in 0..worker_count {
         let seg_client = client.clone();
         let seg_url = url.clone();
+        let seg_coord = coordinator.clone();
         let seg_validators = validators.clone();
         let seg_writer = writer.clone();
         let seg_tracker = tracker.clone();
-        let seg_ckpt = checkpoint.clone();
-        let seg_ctrl = ctrl_rx.clone();
+        let seg_limiter = limiter.clone();
+        let mut seg_ctrl = ctrl_rx.clone();
 
         join_set.spawn(async move {
-            run_segment(
-                seg_client,
-                seg_url,
-                spec,
-                initial_written,
-                total_size,
-                seg_validators,
-                seg_writer,
-                seg_tracker,
-                seg_ckpt,
-                seg_ctrl,
-            )
-            .await
+            loop {
+                let Some(seg) = seg_coord.next_work(&seg_tracker, &mut seg_ctrl).await? else {
+                    return Ok(());
+                };
+                match run_dynamic_segment(
+                    seg_client.clone(),
+                    seg_url.clone(),
+                    seg.clone(),
+                    total_size,
+                    seg_validators.clone(),
+                    seg_writer.clone(),
+                    seg_tracker.clone(),
+                    seg_coord.clone(),
+                    seg_limiter.clone(),
+                    seg_ctrl.clone(),
+                )
+                .await?
+                {
+                    SegmentRunOutcome::Completed => {
+                        seg_coord.mark_completed(seg.id);
+                    }
+                    SegmentRunOutcome::RetiredForLimit => {
+                        return Ok(());
+                    }
+                }
+            }
         });
     }
 
-    let mut total_written: u64 = 0;
     let mut first_error: Option<DownloadError> = None;
 
     while let Some(res) = join_set.join_next().await {
         match res {
-            Ok(Ok(written)) => {
-                total_written = total_written.saturating_add(written);
-            }
+            Ok(Ok(())) => {}
             Ok(Err(err)) => {
                 let is_user_stop = matches!(err, DownloadError::Paused | DownloadError::Cancelled);
                 // Prioritize Cancelled > RemoteFileChanged > first error.
@@ -895,6 +1169,7 @@ async fn execute_segmented(
                             false
                         }
                     });
+                    coordinator.notify_all();
                 }
             }
             Err(join_err) => {
@@ -911,6 +1186,7 @@ async fn execute_segmented(
                         false
                     }
                 });
+                coordinator.notify_all();
             }
         }
     }
@@ -919,15 +1195,7 @@ async fn execute_segmented(
         return Err(err);
     }
 
-    if total_written != total_size {
-        return Err(DownloadError::UnexpectedByteCount {
-            segment_id: 0,
-            expected: total_size,
-            actual: total_written,
-        });
-    }
-
-    Ok(total_written)
+    coordinator.verify_complete()
 }
 
 fn validate_resume_against_probe(

@@ -188,6 +188,7 @@ async fn head_blocked_falls_back_to_range_get_probe() {
         max_connections: 4,
         min_segment_size: 1024 * 1024,
         output_dir: tmp.path().to_path_buf(),
+        host_limits_path: Some(tmp.path().join("host_limits.json")),
         ..DownloadConfig::default()
     };
     let downloader = Downloader::new(config).expect("downloader");
@@ -351,6 +352,7 @@ async fn retries_after_two_503_errors_per_segment() {
         max_connections: 4,
         min_segment_size: 1024 * 1024,
         output_dir: tmp.path().to_path_buf(),
+        host_limits_path: Some(tmp.path().join("host_limits.json")),
         ..DownloadConfig::default()
     };
     let downloader = Downloader::new(config).expect("downloader");
@@ -671,6 +673,7 @@ async fn retry_resumes_from_last_written_byte() {
         max_connections: 2,
         min_segment_size: 1024 * 1024,
         output_dir: tmp.path().to_path_buf(),
+        host_limits_path: Some(tmp.path().join("host_limits.json")),
         ..DownloadConfig::default()
     })
     .expect("downloader");
@@ -766,6 +769,7 @@ async fn retries_429_with_retry_after_seconds_and_http_date() {
         max_connections: 2,
         min_segment_size: 1024 * 1024,
         output_dir: tmp.path().to_path_buf(),
+        host_limits_path: Some(tmp.path().join("host_limits.json")),
         ..DownloadConfig::default()
     })
     .expect("downloader");

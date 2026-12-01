@@ -1,6 +1,10 @@
-//! Per-segment and single-connection download workers with verification and retries.
+//! Per-segment and single-connection download workers with verification, retries,
+//! work-stealing bounds, speed limiting, and adaptive host limit retirement.
 
-use std::time::{Duration, SystemTime};
+use std::error::Error as StdError;
+use std::io::ErrorKind;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::StreamExt;
 use rand::Rng;
@@ -10,8 +14,9 @@ use tokio::sync::watch;
 use tracing::{debug, warn};
 use url::Url;
 
+use crate::coordinator::{DynamicSegment, SegmentCoordinator};
 use crate::error::DownloadError;
-use crate::plan::SegmentSpec;
+use crate::limiter::CompositeLimiter;
 use crate::probe::parse_content_range;
 use crate::progress::{ProgressTracker, SegmentState};
 use crate::sidecar::CheckpointTracker;
@@ -52,41 +57,74 @@ pub struct ResumeValidators {
     pub is_resuming: bool,
 }
 
-/// Downloads a single byte range segment with strict `206` / `Content-Range` verification and retries.
+/// Outcome of running a single dynamic segment assignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SegmentRunOutcome {
+    /// Segment finished writing all bytes up to its current `end_exclusive`.
+    Completed,
+    /// Host rejected this connection; worker retired to lower active concurrency.
+    RetiredForLimit,
+}
+
+/// Downloads a dynamic byte-range segment with strict `206` / `Content-Range` verification,
+/// atomic work-stealing bounds, token-bucket speed limiting, and adaptive host-limit retirement.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn run_segment(
+pub(crate) async fn run_dynamic_segment(
     client: Client,
     url: Url,
-    spec: SegmentSpec,
-    initial_written_up_to: u64,
+    seg: Arc<DynamicSegment>,
     total_size: u64,
     validators: ResumeValidators,
     writer: PartWriter,
     tracker: ProgressTracker,
-    checkpoint: CheckpointTracker,
+    coordinator: SegmentCoordinator,
+    limiter: CompositeLimiter,
     mut ctrl_rx: watch::Receiver<ControlSignal>,
-) -> Result<u64, DownloadError> {
-    let mut current = initial_written_up_to.clamp(spec.start, spec.end.saturating_add(1));
-    let end = spec.end;
+) -> Result<SegmentRunOutcome, DownloadError> {
+    let mut current = seg.written_up_to();
     let mut retries_used: u32 = 0;
 
-    if current > end {
-        tracker.set_segment_state(spec.id, SegmentState::Completed);
-        debug!(segment = spec.id, "segment already complete from sidecar");
-        return Ok(spec.len());
+    if current >= seg.current_end_exclusive() {
+        tracker.set_segment_state(seg.id, SegmentState::Completed);
+        debug!(segment = seg.id, "segment already complete");
+        return Ok(SegmentRunOutcome::Completed);
     }
 
-    tracker.set_segment_state(spec.id, SegmentState::Active);
+    tracker.set_segment_state(seg.id, SegmentState::Active);
 
-    while current <= end {
+    loop {
+        let end_excl = seg.current_end_exclusive();
+        if current >= end_excl {
+            break;
+        }
+
         if let Some(err) = check_stop(&ctrl_rx) {
-            mark_stopped(&tracker, spec.id, *ctrl_rx.borrow());
+            mark_stopped(&tracker, seg.id, *ctrl_rx.borrow());
             return Err(err);
         }
 
-        let range_header = format!("bytes={current}-{end}");
+        if let Some(deadline) = seg.take_not_before() {
+            let now = Instant::now();
+            if deadline > now {
+                tracker.set_segment_state(seg.id, SegmentState::Retrying);
+                let slept = tokio::select! {
+                    () = tokio::time::sleep(deadline - now) => true,
+                    _ = wait_for_stop(&mut ctrl_rx) => false,
+                };
+                if !slept {
+                    let sig = *ctrl_rx.borrow();
+                    mark_stopped(&tracker, seg.id, sig);
+                    return Err(signal_to_error(sig));
+                }
+                tracker.set_segment_state(seg.id, SegmentState::Active);
+                continue;
+            }
+        }
+
+        let req_end = end_excl - 1;
+        let range_header = format!("bytes={current}-{req_end}");
         debug!(
-            segment = spec.id,
+            segment = seg.id,
             range = %range_header,
             retries_used,
             "requesting segment range"
@@ -104,15 +142,20 @@ pub(crate) async fn run_segment(
 
         let Some(send_res) = send_res else {
             let sig = *ctrl_rx.borrow();
-            mark_stopped(&tracker, spec.id, sig);
+            mark_stopped(&tracker, seg.id, sig);
             return Err(signal_to_error(sig));
         };
 
         let resp = match send_res {
             Ok(resp) => resp,
             Err(err) => {
+                if is_connection_limit_reqwest_error(&err)
+                    && coordinator.try_retire_on_limit(seg.id, None, &tracker)
+                {
+                    return Ok(SegmentRunOutcome::RetiredForLimit);
+                }
                 handle_retry(
-                    spec.id,
+                    seg.id,
                     &mut retries_used,
                     None,
                     err.to_string(),
@@ -125,11 +168,20 @@ pub(crate) async fn run_segment(
         };
 
         let status = resp.status();
+        if is_connection_limit_status(status) {
+            let retry_after = parse_retry_after(&resp);
+            if coordinator.try_retire_on_limit(seg.id, retry_after, &tracker) {
+                drop(resp);
+                return Ok(SegmentRunOutcome::RetiredForLimit);
+            }
+        }
+
         if is_retryable_status(status) {
             let retry_after = parse_retry_after(&resp);
             let msg = format!("HTTP {status}");
+            drop(resp);
             handle_retry(
-                spec.id,
+                seg.id,
                 &mut retries_used,
                 retry_after,
                 msg,
@@ -141,32 +193,30 @@ pub(crate) async fn run_segment(
         }
 
         if status == StatusCode::OK {
-            tracker.set_segment_state(spec.id, SegmentState::Failed);
+            tracker.set_segment_state(seg.id, SegmentState::Failed);
             if validators.is_resuming || validators.if_range.is_some() {
                 return Err(DownloadError::RemoteFileChanged {
                     reason: format!(
                         "server returned HTTP 200 instead of 206 for segment {} (If-Range mismatch or range rejected)",
-                        spec.id
+                        seg.id
                     ),
                 });
             }
-            return Err(DownloadError::RangeNotHonored {
-                segment_id: spec.id,
-            });
+            return Err(DownloadError::RangeNotHonored { segment_id: seg.id });
         }
 
         if status == StatusCode::RANGE_NOT_SATISFIABLE && validators.is_resuming {
-            tracker.set_segment_state(spec.id, SegmentState::Failed);
+            tracker.set_segment_state(seg.id, SegmentState::Failed);
             return Err(DownloadError::RemoteFileChanged {
                 reason: format!(
                     "server returned HTTP 416 Range Not Satisfiable for segment {} (remote file likely shrank)",
-                    spec.id
+                    seg.id
                 ),
             });
         }
 
         if status != StatusCode::PARTIAL_CONTENT {
-            tracker.set_segment_state(spec.id, SegmentState::Failed);
+            tracker.set_segment_state(seg.id, SegmentState::Failed);
             return Err(DownloadError::HttpStatus {
                 status: status.as_u16(),
                 url: url.to_string(),
@@ -174,26 +224,26 @@ pub(crate) async fn run_segment(
         }
 
         if let Err(err) = check_response_validators(&resp, &validators) {
-            tracker.set_segment_state(spec.id, SegmentState::Failed);
+            tracker.set_segment_state(seg.id, SegmentState::Failed);
             return Err(err);
         }
 
         if let Err(err) = validate_content_range(
-            spec.id,
+            seg.id,
             &resp,
             current,
-            end,
+            req_end,
             Some(total_size),
             validators.is_resuming,
         ) {
-            tracker.set_segment_state(spec.id, SegmentState::Failed);
+            tracker.set_segment_state(seg.id, SegmentState::Failed);
             return Err(err);
         }
 
         let mut stream = resp.bytes_stream();
-        let mut stream_err: Option<String> = None;
+        let mut stream_err: Option<(String, bool)> = None;
 
-        while current <= end {
+        while current < seg.current_end_exclusive() {
             let next_chunk = tokio::select! {
                 chunk = stream.next() => Some(chunk),
                 _ = wait_for_stop(&mut ctrl_rx) => None,
@@ -201,7 +251,7 @@ pub(crate) async fn run_segment(
 
             let Some(next_chunk) = next_chunk else {
                 let sig = *ctrl_rx.borrow();
-                mark_stopped(&tracker, spec.id, sig);
+                mark_stopped(&tracker, seg.id, sig);
                 return Err(signal_to_error(sig));
             };
 
@@ -211,26 +261,45 @@ pub(crate) async fn run_segment(
                         continue;
                     }
                     let chunk_len = chunk.len() as u64;
-                    let remaining = (end - current) + 1;
-                    if chunk_len > remaining {
-                        tracker.set_segment_state(spec.id, SegmentState::Failed);
+                    let req_remaining = (req_end - current) + 1;
+                    if chunk_len > req_remaining {
+                        tracker.set_segment_state(seg.id, SegmentState::Failed);
                         return Err(DownloadError::UnexpectedByteCount {
-                            segment_id: spec.id,
-                            expected: spec.len(),
-                            actual: (current - spec.start).saturating_add(chunk_len),
+                            segment_id: seg.id,
+                            expected: req_end - seg.start + 1,
+                            actual: (current - seg.start).saturating_add(chunk_len),
                         });
                     }
 
-                    if let Err(err) = writer.write_at(current, chunk).await {
-                        tracker.set_segment_state(spec.id, SegmentState::Failed);
+                    // Atomically reserve bytes under the current (possibly stolen/shrunk) end bound.
+                    let allowed = seg.reserve_chunk(current, chunk_len);
+                    if allowed == 0 {
+                        // A thief shrank our end bound down to <= current; stop cleanly.
+                        break;
+                    }
+                    let to_write = if allowed < chunk_len {
+                        chunk.slice(..allowed as usize)
+                    } else {
+                        chunk
+                    };
+
+                    if let Err(err) = writer.write_at(current, to_write).await {
+                        seg.rollback_uncommitted();
+                        tracker.set_segment_state(seg.id, SegmentState::Failed);
                         return Err(err);
                     }
-                    current += chunk_len;
-                    checkpoint.record_written_up_to(spec.id, current);
-                    tracker.record_bytes(spec.id, chunk_len);
+                    current += allowed;
+                    seg.commit_written(current);
+                    tracker.record_bytes(seg.id, allowed);
+
+                    if let Err(err) = limiter.acquire(allowed, &mut ctrl_rx).await {
+                        mark_stopped(&tracker, seg.id, *ctrl_rx.borrow());
+                        return Err(err);
+                    }
                 }
                 Some(Err(err)) => {
-                    stream_err = Some(err.to_string());
+                    let is_limit = is_connection_limit_reqwest_error(&err);
+                    stream_err = Some((err.to_string(), is_limit));
                     break;
                 }
                 None => {
@@ -239,39 +308,49 @@ pub(crate) async fn run_segment(
             }
         }
 
-        if current > end {
-            // Confirm server did not send trailing bytes beyond the requested range.
-            let trailing = tokio::select! {
-                next = stream.next() => Some(next),
-                _ = wait_for_stop(&mut ctrl_rx) => None,
-            };
-            let Some(trailing) = trailing else {
-                let sig = *ctrl_rx.borrow();
-                mark_stopped(&tracker, spec.id, sig);
-                return Err(signal_to_error(sig));
-            };
-            if let Some(Ok(extra)) = trailing
-                && !extra.is_empty()
-            {
-                tracker.set_segment_state(spec.id, SegmentState::Failed);
-                return Err(DownloadError::UnexpectedByteCount {
-                    segment_id: spec.id,
-                    expected: spec.len(),
-                    actual: spec.len().saturating_add(extra.len() as u64),
-                });
+        let current_end_excl = seg.current_end_exclusive();
+        if current >= current_end_excl {
+            // Only verify no trailing bytes when the segment was NOT shrunk by a thief.
+            if current_end_excl == req_end + 1 {
+                let trailing = tokio::select! {
+                    next = stream.next() => Some(next),
+                    _ = wait_for_stop(&mut ctrl_rx) => None,
+                };
+                let Some(trailing) = trailing else {
+                    let sig = *ctrl_rx.borrow();
+                    mark_stopped(&tracker, seg.id, sig);
+                    return Err(signal_to_error(sig));
+                };
+                if let Some(Ok(extra)) = trailing
+                    && !extra.is_empty()
+                {
+                    tracker.set_segment_state(seg.id, SegmentState::Failed);
+                    let expected = current_end_excl.saturating_sub(seg.start);
+                    return Err(DownloadError::UnexpectedByteCount {
+                        segment_id: seg.id,
+                        expected,
+                        actual: expected.saturating_add(extra.len() as u64),
+                    });
+                }
             }
             break;
         }
 
-        let reason = stream_err.unwrap_or_else(|| {
+        if let Some((_, true)) = &stream_err
+            && coordinator.try_retire_on_limit(seg.id, None, &tracker)
+        {
+            return Ok(SegmentRunOutcome::RetiredForLimit);
+        }
+
+        let reason = stream_err.map(|(m, _)| m).unwrap_or_else(|| {
             format!(
                 "premature EOF: wrote {} of {} bytes",
-                current - spec.start,
-                spec.len()
+                current.saturating_sub(seg.start),
+                current_end_excl.saturating_sub(seg.start)
             )
         });
         handle_retry(
-            spec.id,
+            seg.id,
             &mut retries_used,
             None,
             reason,
@@ -281,19 +360,13 @@ pub(crate) async fn run_segment(
         .await?;
     }
 
-    let written = current - spec.start;
-    if written != spec.len() {
-        tracker.set_segment_state(spec.id, SegmentState::Failed);
-        return Err(DownloadError::UnexpectedByteCount {
-            segment_id: spec.id,
-            expected: spec.len(),
-            actual: written,
-        });
-    }
-
-    tracker.set_segment_state(spec.id, SegmentState::Completed);
-    debug!(segment = spec.id, written, "segment completed");
-    Ok(written)
+    tracker.set_segment_state(seg.id, SegmentState::Completed);
+    debug!(
+        segment = seg.id,
+        written = current.saturating_sub(seg.start),
+        "segment completed"
+    );
+    Ok(SegmentRunOutcome::Completed)
 }
 
 /// Downloads a file over a single HTTP connection, supporting unknown content length
@@ -309,6 +382,7 @@ pub(crate) async fn run_single(
     writer: PartWriter,
     tracker: ProgressTracker,
     checkpoint: CheckpointTracker,
+    limiter: CompositeLimiter,
     mut ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<u64, DownloadError> {
     const SEG_ID: usize = 0;
@@ -489,6 +563,11 @@ pub(crate) async fn run_single(
                     current += chunk_len;
                     checkpoint.record_written_up_to(SEG_ID, current);
                     tracker.record_bytes(SEG_ID, chunk_len);
+
+                    if let Err(err) = limiter.acquire(chunk_len, &mut ctrl_rx).await {
+                        mark_stopped(&tracker, SEG_ID, *ctrl_rx.borrow());
+                        return Err(err);
+                    }
                 }
                 Some(Err(err)) => {
                     stream_err = Some(err.to_string());
@@ -658,6 +737,44 @@ fn validate_content_range_start(
     }
 
     Ok(())
+}
+
+fn is_connection_limit_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+    )
+}
+
+fn is_connection_limit_reqwest_error(err: &reqwest::Error) -> bool {
+    if err.is_timeout() {
+        return false;
+    }
+    if err.is_connect() {
+        return true;
+    }
+    let mut source = err.source();
+    while let Some(cause) = source {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
+            && matches!(
+                io_err.kind(),
+                ErrorKind::ConnectionRefused
+                    | ErrorKind::ConnectionReset
+                    | ErrorKind::ConnectionAborted
+                    | ErrorKind::BrokenPipe
+            )
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    // Some HTTP servers drop the TCP socket immediately without sending a response,
+    // which hyper reports as an incomplete message / closed connection on request send.
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("connection reset")
+        || msg.contains("connection refused")
+        || msg.contains("connection closed before message completed")
+        || msg.contains("incomplete message")
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
