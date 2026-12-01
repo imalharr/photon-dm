@@ -2,6 +2,15 @@
 
 All notable changes to Photon are documented in this file.
 
+## [0.2.1] - 2026-12-02
+
+### Fixed
+- **BitTorrent global speed cap**: wired `global_speed_limit` into `librqbit`'s `SessionOptions::ratelimits` on startup and live runtime updates via `Session::ratelimits.set_download_bps` from both the Speed cap dropdown and Settings.
+
+### Changed
+- **Bundled self-hosted IBM Plex Sans & IBM Plex Mono** (`@fontsource/ibm-plex-sans`, `@fontsource/ibm-plex-mono`) so desktop typography matches the design system identically offline, with cleaner secondary metadata styling.
+- **Bottom console proportions & subtle motion**: expanded console height (`272px`) and live speed curve (`112px`) for cleaner vertical balance, and added subtle ease-out slide-up entrance animations (`prefers-reduced-motion` compliant) for the bottom console, modals, and button presses.
+
 ## [0.2.0] - 2026-12-02
 
 ### Added

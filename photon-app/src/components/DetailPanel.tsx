@@ -25,8 +25,8 @@ const SPEED_PRESETS: { label: string; bytesPerSec: number }[] = [
 
 function SpeedCurve({ samples }: { samples: number[] }) {
   const width = 540;
-  const height = 78;
-  const pad = 4;
+  const height = 112;
+  const pad = 6;
 
   if (samples.length < 2) {
     return (

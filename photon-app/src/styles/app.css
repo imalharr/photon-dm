@@ -207,11 +207,18 @@ select option {
   white-space: nowrap;
   font-size: 12.5px;
   font-weight: 500;
-  transition: background-color 100ms ease, border-color 100ms ease;
+  transition:
+    background-color 120ms ease-out,
+    border-color 120ms ease-out,
+    transform 150ms ease-out;
 }
 
 .btn:hover:not(:disabled) {
   background: var(--bg-hover);
+}
+
+.btn:active:not(:disabled) {
+  transform: scale(0.96);
 }
 
 .btn:disabled {
@@ -255,11 +262,19 @@ select option {
   place-items: center;
   cursor: pointer;
   flex-shrink: 0;
+  transition:
+    background-color 120ms ease-out,
+    color 120ms ease-out,
+    transform 150ms ease-out;
 }
 
 .btn-icon-quiet:hover {
   background: var(--bg-hover);
   color: var(--text-primary);
+}
+
+.btn-icon-quiet:active {
+  transform: scale(0.96);
 }
 
 .btn-inline {
@@ -325,7 +340,9 @@ input[type="radio"] {
   transform: translateX(-100%);
   opacity: 0;
   pointer-events: none;
-  transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 140ms ease;
+  transition:
+    transform 260ms cubic-bezier(0.2, 0, 0, 1),
+    opacity 180ms ease-out;
 }
 
 .sidebar-drawer.open {
@@ -613,7 +630,7 @@ input[type="radio"] {
 
 /* Slim collapsed bottom status bar */
 .console-slim {
-  height: 38px;
+  height: 42px;
   padding: 0 28px;
   background: var(--bg-tray);
   border-top: 1px solid var(--border-subtle);
@@ -623,6 +640,7 @@ input[type="radio"] {
   font-size: 12px;
   color: var(--text-secondary);
   flex-shrink: 0;
+  animation: console-slim-enter 180ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
 .console-slim-left {
@@ -656,14 +674,16 @@ input[type="radio"] {
 
 /* Bottom Studio Console Tray */
 .console-tray {
-  height: 224px;
+  height: 272px;
   background: var(--bg-tray);
   border-top: 1px solid var(--border-strong);
-  padding: 16px 28px 14px;
+  padding: 20px 28px 18px;
   display: grid;
-  grid-template-columns: minmax(260px, 350px) 1fr 216px;
-  gap: 28px;
+  grid-template-columns: minmax(270px, 360px) 1fr 224px;
+  gap: 32px;
   flex-shrink: 0;
+  animation: console-tray-enter 320ms cubic-bezier(0.2, 0, 0, 1) both;
+  will-change: transform, opacity;
 }
 
 .tray-left {
@@ -699,10 +719,10 @@ input[type="radio"] {
 }
 
 .tray-kv {
-  margin: 12px 0 0;
+  margin: 14px 0 0;
   display: grid;
   grid-template-columns: 72px 1fr;
-  row-gap: 6px;
+  row-gap: 8px;
   column-gap: 10px;
   font-size: 12px;
 }
@@ -742,15 +762,16 @@ input[type="radio"] {
 
 .tray-svg {
   width: 100%;
-  height: 78px;
+  height: 112px;
   display: block;
+  margin-top: 6px;
 }
 
 .seg-bar-wrap {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-top: 8px;
+  gap: 7px;
+  padding-top: 10px;
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -765,14 +786,14 @@ input[type="radio"] {
   display: grid;
   grid-template-columns: repeat(16, 1fr);
   gap: 3px;
-  height: 10px;
+  height: 12px;
 }
 
 .seg-bar-flex {
   display: flex;
   width: 100%;
   gap: 3px;
-  height: 10px;
+  height: 12px;
 }
 
 .seg-cell {
@@ -786,6 +807,7 @@ input[type="radio"] {
   display: block;
   height: 100%;
   background: var(--accent);
+  transition: width 180ms cubic-bezier(0.2, 0, 0, 1);
 }
 
 .seg-cell > i.ok {
@@ -919,6 +941,7 @@ input[type="radio"] {
   align-items: center;
   justify-content: center;
   padding: var(--sp-4);
+  animation: backdrop-fade-in 180ms ease-out both;
 }
 
 .modal {
@@ -931,6 +954,7 @@ input[type="radio"] {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-md);
   overflow: hidden;
+  animation: modal-enter 240ms cubic-bezier(0.2, 0, 0, 1) both;
 }
 
 .modal-header {
@@ -1178,4 +1202,62 @@ input[type="radio"] {
   font-size: 15px;
   font-weight: 500;
   pointer-events: none;
+}
+
+/* Motion keyframes */
+@keyframes console-tray-enter {
+  from {
+    opacity: 0;
+    transform: translateY(28px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes console-slim-enter {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes backdrop-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes modal-enter {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .console-tray,
+  .console-slim,
+  .modal-backdrop,
+  .modal {
+    animation: none;
+  }
+  .sidebar-drawer,
+  .btn,
+  .btn-icon-quiet,
+  .seg-cell > i {
+    transition: none;
+  }
 }
