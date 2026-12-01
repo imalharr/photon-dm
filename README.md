@@ -2,14 +2,14 @@
 
 Photon is an open-source, MIT-licensed download manager for Linux, built in Rust and targeting CachyOS / Arch on Wayland + Hyprland.
 
-Current status: **Phase 1: engine + CLI**
+Current status: **Phase 2: crash-safe resume**
 
 ## Architecture
 
 This repository is a Cargo workspace:
 
-- `crates/photon-engine`: pure Rust download engine library (Tokio + reqwest with rustls). Handles probing, range splitting, preallocated positional writes, per-segment retries, progress reporting, and pause/cancel control.
-- `crates/photon-cli`: command-line frontend for running and testing the engine.
+- `crates/photon-engine`: pure Rust download engine library (Tokio + reqwest with rustls). Handles probing, range splitting, preallocated positional writes, per-segment retries, crash-safe `.part.photon` sidecar checkpointing, `If-Range` resume validation, progress reporting, and pause/cancel control.
+- `crates/photon-cli`: command-line frontend for running, resuming, and inspecting downloads.
 
 ## Building
 
@@ -29,7 +29,11 @@ CLI options:
 
 ```text
 photon <URL> [-o DIR] [-c CONNECTIONS] [--header "K: V"]...
+photon resume <PART_FILE> [-c CONNECTIONS] [--header "K: V"]...
+photon inspect <PART_FILE>
 ```
+
+Running `photon <URL>` automatically resumes if a matching `.part` file and `.part.photon` sidecar exist in the output directory.
 
 ## Testing
 
@@ -52,12 +56,12 @@ Caveat: these numbers are specific to my network, route, and time of day. Openin
 
 ## Roadmap
 
-1. **Phase 1: Engine + CLI** (current) - Core multi-connection HTTP(S) engine, probing, positional file writes, retry with backoff, pause/cancel, and a CLI for verification.
-2. **Phase 2: Persistence + Resume** - Crash-safe metadata persistence, resume across restarts, ETag/Last-Modified validation, and dynamic work-stealing.
-3. **Phase 3: Queue + Scheduler** - Download queues, concurrency limits, bandwidth throttling, and categories.
-4. **Phase 4: Desktop UI** - Tauri 2 + React/TypeScript desktop app (`photon-app`) tuned for Wayland + Hyprland.
-5. **Phase 5: Browser Integration** - Native messaging host (`photon-host`) and MV3 extensions for Chrome and Firefox.
-6. **Phase 6: Checksums + Post-processing** - Hash verification (SHA-256/MD5), archive inspection, and notifications.
+1. **Phase 1: Engine + CLI** (done) - Core multi-connection HTTP(S) engine, probing, positional file writes, retry with backoff, pause/cancel, and a CLI for verification.
+2. **Phase 2: Crash-Safe Resume** (done) - Versioned `.part.photon` sidecar persistence, atomic fsync checkpointing, `If-Range` validation, corruption/truncation safety, and CLI `resume`/`inspect` commands.
+3. **Phase 3: Dynamic Work-Stealing + Bandwidth Limits + Checksums** - Dynamic tail splitting, token-bucket speed limiting, and SHA-256/SHA-512/MD5 verification.
+4. **Phase 4: Core Daemon + Queue + Scheduler** - `photon-core` with SQLite state, queues, concurrency limits, scheduler, and local IPC server.
+5. **Phase 5: Desktop UI** - Tauri 2 + React/TypeScript desktop app (`photon-app`) tuned for Wayland + Hyprland.
+6. **Phase 6: Browser Integration** - Native messaging host (`photon-host`) and MV3 extensions for Chrome and Firefox.
 7. **Phase 7: Packaging + Polish** - AUR PKGBUILD, systemd user service integration, and release automation.
 
 ## License
