@@ -3,10 +3,13 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use librqbit::api::TorrentIdOrHash;
+use librqbit::limits::LimitsConfig;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ManagedTorrent, Session, SessionOptions,
 };
@@ -146,11 +149,24 @@ pub fn torrent_display_name(source: &str) -> Option<String> {
     None
 }
 
+/// Minimum non-zero BitTorrent download cap in bytes/sec (16 KiB/s) so `governor`'s
+/// per-second burst capacity can always satisfy standard 16 KiB BitTorrent piece blocks.
+const MIN_TORRENT_DOWNLOAD_BPS: u64 = 16_384;
+
+fn to_torrent_download_bps(bytes_per_sec: u64) -> Option<NonZeroU32> {
+    if bytes_per_sec == 0 {
+        return None;
+    }
+    let clamped = bytes_per_sec.clamp(MIN_TORRENT_DOWNLOAD_BPS, u64::from(u32::MAX));
+    NonZeroU32::new(clamped as u32)
+}
+
 type HandleMap = Arc<Mutex<HashMap<String, (usize, Arc<ManagedTorrent>)>>>;
 
 /// Lazily initialized shared `librqbit` session and loopback HTTP Range stream server.
 pub struct TorrentEngine {
     default_dir: PathBuf,
+    global_download_bps: AtomicU64,
     session: OnceCell<Arc<Session>>,
     stream_addr: OnceCell<SocketAddr>,
     handles: HandleMap,
@@ -159,32 +175,67 @@ pub struct TorrentEngine {
 impl TorrentEngine {
     /// Creates a lazy torrent engine (no network sockets opened until a torrent starts).
     #[must_use]
-    pub fn new(default_dir: PathBuf) -> Self {
+    pub fn new(default_dir: PathBuf, initial_speed_limit: u64) -> Self {
         Self {
             default_dir,
+            global_download_bps: AtomicU64::new(initial_speed_limit),
             session: OnceCell::new(),
             stream_addr: OnceCell::new(),
             handles: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
+    /// Updates the global BitTorrent download speed cap (`0` = unlimited).
+    /// Takes effect immediately on an active session and is persisted for lazy startup.
+    pub fn set_global_speed_limit(&self, bytes_per_sec: u64) {
+        self.global_download_bps
+            .store(bytes_per_sec, Ordering::Relaxed);
+        if let Some(session) = self.session.get() {
+            session
+                .ratelimits
+                .set_download_bps(to_torrent_download_bps(bytes_per_sec));
+        }
+    }
+
+    /// Returns the currently configured BitTorrent global speed cap in bytes/sec (`0` = unlimited).
+    #[must_use]
+    pub fn global_speed_limit(&self) -> u64 {
+        self.global_download_bps.load(Ordering::Relaxed)
+    }
+
     async fn session(&self) -> Result<Arc<Session>, String> {
         let dir = self.default_dir.clone();
-        self.session
+        let initial_limit = self.global_download_bps.load(Ordering::Relaxed);
+        let session = self
+            .session
             .get_or_try_init(|| async move {
                 let _ = std::fs::create_dir_all(&dir);
                 let opts = SessionOptions {
                     fastresume: true,
                     persistence: None,
+                    ratelimits: LimitsConfig {
+                        download_bps: to_torrent_download_bps(initial_limit),
+                        upload_bps: None,
+                    },
                     ..Default::default()
                 };
-                info!(dir = %dir.display(), "initializing librqbit BitTorrent session");
+                info!(
+                    dir = %dir.display(),
+                    download_bps = initial_limit,
+                    "initializing librqbit BitTorrent session"
+                );
                 Session::new_with_opts(dir, opts)
                     .await
                     .map_err(|err| format!("failed to initialize BitTorrent session: {err}"))
             })
             .await
-            .cloned()
+            .cloned()?;
+        // Sync in case the user changed the speed cap while the session was initializing.
+        let latest = self.global_download_bps.load(Ordering::Relaxed);
+        session
+            .ratelimits
+            .set_download_bps(to_torrent_download_bps(latest));
+        Ok(session)
     }
 
     async fn ensure_stream_server(&self) -> Result<SocketAddr, String> {
@@ -498,5 +549,26 @@ mod tests {
             Some("archive.zip"),
             Some("application/zip")
         ));
+    }
+
+    #[test]
+    fn maps_torrent_speed_limit_safely() {
+        assert_eq!(to_torrent_download_bps(0), None);
+        assert_eq!(
+            to_torrent_download_bps(1_024),
+            NonZeroU32::new(MIN_TORRENT_DOWNLOAD_BPS as u32)
+        );
+        assert_eq!(
+            to_torrent_download_bps(2 * 1024 * 1024),
+            NonZeroU32::new(2 * 1024 * 1024)
+        );
+        assert_eq!(to_torrent_download_bps(u64::MAX), NonZeroU32::new(u32::MAX));
+
+        let engine = TorrentEngine::new(PathBuf::from("/tmp"), 512 * 1024);
+        assert_eq!(engine.global_speed_limit(), 512 * 1024);
+        engine.set_global_speed_limit(5 * 1024 * 1024);
+        assert_eq!(engine.global_speed_limit(), 5 * 1024 * 1024);
+        engine.set_global_speed_limit(0);
+        assert_eq!(engine.global_speed_limit(), 0);
     }
 }

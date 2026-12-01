@@ -195,7 +195,10 @@ impl Manager {
         let inner = Arc::new(ManagerInner {
             db,
             downloader,
-            torrent_engine: Arc::new(TorrentEngine::new(config.downloads_dir.clone())),
+            torrent_engine: Arc::new(TorrentEngine::new(
+                config.downloads_dir.clone(),
+                settings.global_speed_limit,
+            )),
             clock,
             post_actions,
             event_tx,
@@ -660,6 +663,9 @@ impl Manager {
         match target {
             SpeedLimitTarget::Global => {
                 self.inner.downloader.set_global_speed_limit(bytes_per_sec);
+                self.inner
+                    .torrent_engine
+                    .set_global_speed_limit(bytes_per_sec);
                 let updated = {
                     let mut rt = self.lock_runtime();
                     rt.settings.global_speed_limit = bytes_per_sec;
@@ -940,6 +946,9 @@ impl Manager {
             .clamp(1, photon_engine::MAX_CONNECTIONS_LIMIT);
         self.inner
             .downloader
+            .set_global_speed_limit(settings.global_speed_limit);
+        self.inner
+            .torrent_engine
             .set_global_speed_limit(settings.global_speed_limit);
         self.inner.db.save_settings(&settings)?;
         {
