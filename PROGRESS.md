@@ -52,3 +52,22 @@
   - `cargo fmt --check`: pass
   - `cargo clippy --workspace --all-targets -- -D warnings`: pass
   - `cargo test --workspace`: 77 passed, 0 failed (8 core unit tests, 8 core integration tests, 1 core CLI test, 6 existing CLI tests, 19 engine unit tests, 14 Phase 1 engine tests, 8 Phase 2 resume tests, 12 Phase 3 engine tests, 1 doctest).
+
+## Phase 5: Desktop App (Tauri 2 + React + TypeScript)
+- Timestamp: 2026-12-01 08:05 IST
+- Branch: `phase-5-app`
+- Summary:
+  - Extended `photon-engine` (`Downloader::probe`) and `photon-core` (`Manager::probe_url`, `Manager::clear_host_limits`, `Manager::list_host_limits`, `Manager::pause_all`, `Manager::resume_all`, `AddDownloadRequest::{start_paused, max_connections}`, and `SegmentSnapshot` in `CoreEvent::DownloadProgress`) so `photon-app` wraps only `photon-core` and never touches the engine directly.
+  - Added `photon-app/` (Vite + React 19 + TypeScript strict + Zustand + `@tanstack/react-virtual` + `lucide-react`) and `photon-app/src-tauri/` (workspace crate `photon-app`, Tauri 2 with tray icon, dialog, notification, and clipboard plugins).
+  - Implemented dense dark-by-default UI with light and system themes via CSS variables, 4px spacing grid, visible keyboard focus, plain text "Photon" wordmark, sortable/resizable virtualized table (5,000-row tested), Shift/Ctrl multi-select, right-click context menu, right-hand detail panel (URL, save path, active connections, per-segment progress map, live SVG speed graph, checksum), Add Download dialog (multi-line URLs, live probe preview, folder/queue/category/connections/headers/checksum, start now or add paused), Queue Manager (CRUD, concurrency, speed cap, weekly schedule editor, post-completion action), Settings screen (default folder, connections 1-32, global speed cap, per-category folders, auto-resume, tray toggles, notifications, optional clipboard watcher off by default, theme, fixed English language, clear learned host limits, keep cookies toggle), drag-and-drop URL or text file support, 100 ms (~10 Hz) batched event bridge, system tray (Show/Hide, Pause All, Resume All, Quit, close-to-tray), desktop notifications on completion/failure, and single-instance forwarding via `photon-core` Unix-socket IPC.
+  - Added `--version` and `--help` flags in `photon-app` before GTK initialization.
+  - Verified live Wayland startup (`timeout 3s ./target/debug/photon-app` with isolated `XDG_DATA_HOME`): process stayed alive cleanly for the full 3 seconds, applied SQLite migration, and bound `$XDG_RUNTIME_DIR/photon.sock` with `0600` permissions. Interactive visual inspection of the rendered WebKitGTK window, tray menu clicks, and native folder picker dialogs was not automated in this unattended run.
+- Test results:
+  - `npm run lint` (`eslint src`): pass
+  - `npx tsc --noEmit`: pass
+  - `npm test` (Vitest + React Testing Library): 7 passed, 0 failed (`DownloadsTable`, `AddDownloadDialog`, `SettingsView`, including 5,000-row virtualization)
+  - `npm run build`: pass
+  - `cargo fmt --check`: pass
+  - `cargo clippy --workspace --all-targets -- -D warnings`: pass
+  - `cargo test --workspace`: 90 passed, 0 failed (7 `photon-app` command/batcher tests, 14 core integration tests, 8 core unit tests, 1 core CLI test, 6 CLI tests, 19 engine unit tests, 14 Phase 1 engine tests, 8 Phase 2 resume tests, 12 Phase 3 engine tests, 1 doctest)
+  - `cargo build -p photon-app` and `./target/debug/photon-app --version`: pass (`photon-app 0.1.0`)

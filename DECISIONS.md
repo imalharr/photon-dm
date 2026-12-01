@@ -70,3 +70,21 @@ This file records design decisions made during unattended implementation phases.
 ### 5. Embedded CLI state access via `CoreConfig::start_scheduler`
 - Decision: Added `start_scheduler: bool` (default `true`) to `CoreConfig`. Short-lived CLI commands (`photon list`, `photon queue ...`, and `photon add` without `--wait`) construct `Manager` with `start_scheduler = false`, while `photon add --wait` enables the scheduler and waits for completion.
 - Reason: Reuses all `Manager` validation, categorization, and queue logic in `photon-cli` without spawning or interrupting background transfers during read-only or enqueue-only CLI invocations.
+
+## Phase 5: Desktop App (`photon-app`)
+
+### 1. Keep `photon-app` decoupled from `photon-engine`
+- Decision: Added `Downloader::probe` in `photon-engine` and exposed `Manager::probe_url`, `Manager::clear_host_limits`, `Manager::list_host_limits`, `Manager::pause_all`, `Manager::resume_all`, `AddDownloadRequest::{start_paused, max_connections}`, and `SegmentSnapshot` on `CoreEvent::DownloadProgress` in `photon-core`. `photon-app` depends only on `photon-core`.
+- Reason: Preserves the architecture boundary where UI never touches the engine directly while giving the Add Download dialog live probing, the detail panel real per-segment progress, and Settings direct host-limit management.
+
+### 2. Separate desktop UI preferences from `photon-core` SQLite settings
+- Decision: Store UI-only preferences (`default_download_dir`, `start_minimized_to_tray`, `close_to_tray`, `notifications_enabled`, `theme`, `clipboard_watcher`, `language` fixed to `"en"`) in `$XDG_DATA_HOME/photon/ui_settings.json` via `UiSettingsStore` in `photon-app`, and merge them with `photon-core::Settings` in the `AppSettings` DTO exchanged with React.
+- Reason: Keeps `photon-core` free of desktop/tray concerns while presenting a single unified Settings form in the app.
+
+### 3. Event batching and table virtualization
+- Decision: Coalesce `CoreEvent::DownloadProgress` snapshots per download ID in `EventBatcher` and emit a `CoreEventBatch` to the webview on a 100 ms ticker (at most 10 updates per second). Virtualize the downloads table with `@tanstack/react-virtual` and manage UI state with Zustand.
+- Reason: Prevents IPC and React render flooding during multi-connection transfers and keeps 5,000-row lists responsive without heavy UI libraries.
+
+### 4. Initializing `photon-core::Manager` inside Tauri's Tokio runtime
+- Decision: Construct `Manager::new(default_core_config())` inside `tauri::async_runtime::block_on(...)` during Tauri `setup`, and run single-instance IPC forwarding (`try_forward_to_running_instance`) before GTK initialization in `main.rs`.
+- Reason: Tauri's `setup` callback runs on the GTK main thread outside a Tokio reactor context, while `Manager::new` spawns the async scheduler loop. Doing single-instance forwarding before GTK init also makes second launches exit immediately without flashing a window.

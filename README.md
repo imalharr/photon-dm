@@ -2,7 +2,7 @@
 
 Photon is an open-source, MIT-licensed download manager for Linux, built in Rust and targeting CachyOS / Arch on Wayland + Hyprland.
 
-Current status: **Phase 4: core (SQLite state, queues, scheduler, checksums, IPC)**
+Current status: **Phase 5: desktop app (`photon-app`, Tauri 2 + React + TypeScript)**
 
 ## Architecture
 
@@ -11,14 +11,24 @@ This repository is a Cargo workspace:
 - `crates/photon-engine`: pure Rust download engine library (Tokio + reqwest with rustls). Handles probing, range splitting, dynamic work-stealing, slow-connection handling, adaptive per-host connection limits (`host_limits.json`), global/queue/per-download token-bucket speed limits, preallocated positional writes, per-segment retries, crash-safe `.part.photon` sidecar checkpointing, `If-Range` resume validation, progress reporting, and pause/cancel control.
 - `crates/photon-core`: core state and orchestration library. Manages SQLite persistence (`~/.local/share/photon/photon.db`) with versioned migrations, queues with concurrency limits and speed caps, weekly per-queue schedules, post-completion actions, category routing by file extension and MIME type, SHA-256/SHA-1/MD5 checksum verification, startup crash recovery, opt-in cookie persistence, and a local Unix-socket JSON-lines IPC server (see [docs/ipc.md](docs/ipc.md)).
 - `crates/photon-cli`: command-line frontend for running, resuming, and inspecting downloads, managing learned host limits, and testing `photon-core` queues and state in embedded mode.
+- `photon-app/`: Tauri 2 + React + TypeScript desktop app (`photon-app` crate in `photon-app/src-tauri/`). Wraps `photon-core::Manager` over Tauri commands and 10 Hz batched events, with a virtualized sortable/resizable table, per-segment map and live speed graph detail panel, multi-URL Add Download dialog with probing, Queue Manager, Settings screen, system tray, desktop notifications, drag-and-drop URL/file import, and single-instance IPC forwarding.
 
 ## Building
 
-Requires a recent stable Rust toolchain (`rustc`, `cargo`).
+Requires a recent stable Rust toolchain (`rustc`, `cargo`). Building `photon-app` also requires Node.js/npm, `webkit2gtk-4.1`, `gtk3`, and `libayatana-appindicator`.
 
 ```bash
+cd photon-app && npm install && npm run build && cd ..
 cargo build --release
 ```
+
+Run the desktop app:
+
+```bash
+./target/release/photon-app
+```
+
+On Wayland/Hyprland, `photon-app` starts natively without extra environment variables on current `webkit2gtk-4.1`. If you encounter a blank window on a specific GPU/driver combination, launch with `WEBKIT_DISABLE_COMPOSITING_MODE=1 ./target/release/photon-app`.
 
 Run a download with the CLI:
 
@@ -46,6 +56,7 @@ Running `photon <URL>` automatically resumes if a matching `.part` file and `.pa
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --check
+cd photon-app && npm run lint && npx tsc --noEmit && npm test && npm run build
 ```
 
 ## Benchmarks
@@ -78,7 +89,7 @@ Caveat: internet numbers depend on the network, route, and time of day. Opening 
 2. **Phase 2: Crash-Safe Resume** (done) - Versioned `.part.photon` sidecar persistence, atomic fsync checkpointing, `If-Range` validation, corruption/truncation safety, and CLI `resume`/`inspect` commands.
 3. **Phase 3: Work-Stealing + Adaptive Connections** (done) - Dynamic work-stealing with atomic bounds, slow-connection stealing, adaptive per-host connection limits persisted to XDG data dir, global and per-download token-bucket speed limiters with live `set_speed_limit`, and local throttled benchmarks.
 4. **Phase 4: Core Daemon + Queue + Scheduler** (done) - `photon-core` with SQLite state and versioned migrations, queues with concurrency/speed caps and priority/manual ordering, weekly scheduler, categories, checksum verification, crash recovery, opt-in cookie persistence, local Unix-socket IPC (`docs/ipc.md`), and embedded CLI subcommands (`add`, `list`, `queue`).
-5. **Phase 5: Desktop UI** - Tauri 2 + React/TypeScript desktop app (`photon-app`) tuned for Wayland + Hyprland.
+5. **Phase 5: Desktop UI** (done) - Tauri 2 + React/TypeScript desktop app (`photon-app`) tuned for Wayland + Hyprland.
 6. **Phase 6: Browser Integration** - Native messaging host (`photon-host`) and MV3 extensions for Chrome and Firefox.
 7. **Phase 7: Packaging + Polish** - AUR PKGBUILD, systemd user service integration, and release automation.
 
