@@ -29,7 +29,7 @@
   "bundle": {
     "active": true,
     "targets": ["appimage", "deb"],
-    "category": "Network",
+    "category": "Utility",
     "shortDescription": "Multi-connection HTTP(S) download manager for Linux",
     "longDescription": "Photon is a multi-connection HTTP(S) download manager built in Rust with crash-safe resume, dynamic work-stealing, queues, scheduling, and browser integration.",
     "icon": [
