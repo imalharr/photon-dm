@@ -1,0 +1,96 @@
+:root {
+  --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* 4px spacing grid */
+  --sp-1: 4px;
+  --sp-2: 8px;
+  --sp-3: 12px;
+  --sp-4: 16px;
+  --sp-5: 20px;
+  --sp-6: 24px;
+
+  /* Dark theme (default) */
+  --bg-app: #111317;
+  --bg-surface: #171a21;
+  --bg-elevated: #1e222b;
+  --bg-hover: #252a35;
+  --bg-selected: #1e2d45;
+  --bg-input: #0e1014;
+  --bg-bar-track: #262b36;
+
+  --border-subtle: #262b36;
+  --border-strong: #373f4f;
+
+  --text-primary: #e6e9ef;
+  --text-secondary: #9aa3b2;
+  --text-muted: #6c7585;
+
+  /* Single accent color */
+  --accent: #3b82f6;
+  --accent-hover: #2563eb;
+  --accent-text: #ffffff;
+
+  /* Semantic status colors (restrained, flat) */
+  --status-ok: #22c55e;
+  --status-warn: #eab308;
+  --status-err: #ef4444;
+  --status-muted: #6c7585;
+
+  --radius-sm: 3px;
+  --radius-md: 4px;
+}
+
+@media (prefers-color-scheme: light) {
+  :root[data-theme="system"] {
+    --bg-app: #f4f5f7;
+    --bg-surface: #ffffff;
+    --bg-elevated: #f9fafb;
+    --bg-hover: #eef1f5;
+    --bg-selected: #dbeafe;
+    --bg-input: #ffffff;
+    --bg-bar-track: #e2e6ed;
+
+    --border-subtle: #dce1e8;
+    --border-strong: #b8c2d0;
+
+    --text-primary: #14181f;
+    --text-secondary: #4a5568;
+    --text-muted: #718096;
+
+    --accent: #2563eb;
+    --accent-hover: #1d4ed8;
+    --accent-text: #ffffff;
+
+    --status-ok: #16a34a;
+    --status-warn: #ca8a04;
+    --status-err: #dc2626;
+    --status-muted: #718096;
+  }
+}
+
+:root[data-theme="light"] {
+  --bg-app: #f4f5f7;
+  --bg-surface: #ffffff;
+  --bg-elevated: #f9fafb;
+  --bg-hover: #eef1f5;
+  --bg-selected: #dbeafe;
+  --bg-input: #ffffff;
+  --bg-bar-track: #e2e6ed;
+
+  --border-subtle: #dce1e8;
+  --border-strong: #b8c2d0;
+
+  --text-primary: #14181f;
+  --text-secondary: #4a5568;
+  --text-muted: #718096;
+
+  --accent: #2563eb;
+  --accent-hover: #1d4ed8;
+  --accent-text: #ffffff;
+
+  --status-ok: #16a34a;
+  --status-warn: #ca8a04;
+  --status-err: #dc2626;
+  --status-muted: #718096;
+}

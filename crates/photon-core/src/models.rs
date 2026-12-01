@@ -214,6 +214,10 @@ pub struct AddDownloadRequest {
     pub priority: i32,
     /// Optional MIME type hint for initial categorization.
     pub mime_type: Option<String>,
+    /// When `true`, insert the download in `Paused` state instead of `Queued`.
+    pub start_paused: bool,
+    /// Optional per-download connection limit override (`1..=32`).
+    pub max_connections: Option<usize>,
 }
 
 impl fmt::Debug for AddDownloadRequest {
@@ -232,8 +236,44 @@ impl fmt::Debug for AddDownloadRequest {
             .field("checksum_expected", &self.checksum_expected)
             .field("priority", &self.priority)
             .field("mime_type", &self.mime_type)
+            .field("start_paused", &self.start_paused)
+            .field("max_connections", &self.max_connections)
             .finish()
     }
+}
+
+/// Metadata returned when probing a remote URL before adding a download.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeInfo {
+    /// Original requested URL.
+    pub url: String,
+    /// Final URL after HTTP redirects.
+    pub final_url: String,
+    /// Resolved filename from `Content-Disposition` or URL path.
+    pub filename: String,
+    /// Total file size in bytes, if reported.
+    pub size: Option<u64>,
+    /// Whether the server supports byte-range requests (resumable / multi-connection).
+    pub resumable: bool,
+    /// Normalized MIME type, if reported.
+    pub content_type: Option<String>,
+    /// Auto-detected category.
+    pub category: Category,
+}
+
+/// Snapshot of a single transfer segment for progress visualization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SegmentSnapshot {
+    /// Zero-based segment identifier.
+    pub id: usize,
+    /// Start byte offset (inclusive).
+    pub start: u64,
+    /// End byte offset (inclusive), or `None` when total length is unknown.
+    pub end: Option<u64>,
+    /// Bytes written to disk for this segment.
+    pub bytes_done: u64,
+    /// Segment state (`pending`, `active`, `retrying`, `completed`, `paused`, `cancelled`, `failed`).
+    pub state: String,
 }
 
 /// Filter options for [`crate::Manager::list`].
@@ -375,6 +415,9 @@ pub enum CoreEvent {
         active_connections: usize,
         /// Current lifecycle state.
         status: DownloadState,
+        /// Per-segment progress snapshots for UI visualization.
+        #[serde(default)]
+        segments: Vec<SegmentSnapshot>,
     },
     /// A download was removed from the database.
     DownloadRemoved {
