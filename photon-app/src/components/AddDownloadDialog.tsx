@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { FolderOpen, RefreshCw, X } from "lucide-react";
+import { FileUp, FolderOpen, RefreshCw, X } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import {
@@ -78,10 +78,25 @@ export function AddDownloadDialog() {
     if (picked) setFolder(picked);
   };
 
+  const handlePickTorrents = async () => {
+    const picked = await api.pickTorrentFiles(
+      settings?.default_download_dir || undefined,
+    );
+    if (picked.length === 0) return;
+    setFormError(null);
+    setUrlsText((prev) => {
+      const existing = prev.trim();
+      const joined = picked.join("\n");
+      return existing ? `${existing}\n${joined}` : joined;
+    });
+  };
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (parsed.valid.length === 0) {
-      setFormError("Enter at least one valid HTTP or HTTPS URL.");
+      setFormError(
+        "Enter an HTTP/HTTPS URL, magnet link, or choose a .torrent file.",
+      );
       return;
     }
     setFormError(null);
@@ -147,11 +162,13 @@ export function AddDownloadDialog() {
           {formError && <div className="detail-error">{formError}</div>}
 
           <div className="form-field">
-            <label htmlFor="add-urls">URLs (one per line)</label>
+            <label htmlFor="add-urls">
+              URLs (one per line) — HTTP, magnet, or .torrent file
+            </label>
             <textarea
               id="add-urls"
               rows={4}
-              placeholder="https://example.com/file.tar.xz"
+              placeholder="https://example.com/file.tar.xz, magnet:?..., or click Choose .torrent file"
               value={urlsText}
               onChange={(e) => setUrlsText(e.target.value)}
               autoFocus
@@ -161,6 +178,7 @@ export function AddDownloadDialog() {
                 display: "flex",
                 alignItems: "center",
                 justifyContent: "space-between",
+                gap: 8,
                 fontSize: 12,
                 color: "var(--text-secondary)",
               }}
@@ -171,15 +189,25 @@ export function AddDownloadDialog() {
                   ? `, ${parsed.invalid.length} ignored`
                   : ""}
               </span>
-              <button
-                type="button"
-                className="btn"
-                disabled={probing || parsed.valid.length === 0}
-                onClick={() => void handleProbe()}
-              >
-                <RefreshCw size={12} aria-hidden="true" />
-                {probing ? "Probing..." : "Probe URLs"}
-              </button>
+              <div style={{ display: "flex", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => void handlePickTorrents()}
+                >
+                  <FileUp size={12} aria-hidden="true" />
+                  Choose .torrent file
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={probing || parsed.valid.length === 0}
+                  onClick={() => void handleProbe()}
+                >
+                  <RefreshCw size={12} aria-hidden="true" />
+                  {probing ? "Probing..." : "Probe URLs"}
+                </button>
+              </div>
             </div>
           </div>
 

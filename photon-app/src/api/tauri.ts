@@ -87,6 +87,20 @@ export const api = {
     return typeof selected === "string" ? selected : null;
   },
 
+  pickTorrentFiles: async (defaultPath?: string): Promise<string[]> => {
+    if (!isTauriRuntime()) return [];
+    const selected = await openDialog({
+      directory: false,
+      multiple: true,
+      defaultPath,
+      filters: [{ name: "Torrent files", extensions: ["torrent"] }],
+    });
+    if (Array.isArray(selected)) {
+      return selected.filter((item): item is string => typeof item === "string");
+    }
+    return typeof selected === "string" ? [selected] : [];
+  },
+
   listenCoreEvents: (cb: (batch: CoreEventBatch) => void): Promise<UnlistenFn> =>
     listen<CoreEventBatch>("photon://events", (ev) => cb(ev.payload)),
 
