@@ -1,0 +1,23 @@
+{
+  "name": "photon-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Browser extension (Chrome and Firefox MV3) for Photon download manager",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "validate": "node scripts/validate-manifests.mjs",
+    "test": "vitest run",
+    "lint": "eslint src scripts",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "esbuild": "^0.25.0",
+    "eslint": "^9.39.0",
+    "globals": "^16.0.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.50.0",
+    "vitest": "^4.0.0"
+  }
+}

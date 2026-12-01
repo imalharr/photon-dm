@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Photon</title>
+    <link rel="stylesheet" href="tokens.css" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="popup">
+      <header class="popup-header">
+        <span class="wordmark">Photon</span>
+        <label class="toggle" for="enabled-toggle">
+          <input id="enabled-toggle" type="checkbox" />
+          <span class="toggle-track" aria-hidden="true"></span>
+          <span class="toggle-label" id="enabled-label">On</span>
+        </label>
+      </header>
+
+      <section class="status-card" aria-live="polite">
+        <div class="status-row">
+          <span class="status-dot" id="status-dot"></span>
+          <span class="status-title" id="status-title">Checking host...</span>
+        </div>
+        <p class="status-detail" id="status-detail">
+          Querying local native messaging host.
+        </p>
+      </section>
+
+      <p class="hint">Hold Alt while clicking a link to download in the browser.</p>
+
+      <footer class="popup-footer">
+        <button id="refresh-btn" type="button" class="btn btn-secondary">
+          Refresh
+        </button>
+        <button id="options-btn" type="button" class="btn btn-primary">
+          Options
+        </button>
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

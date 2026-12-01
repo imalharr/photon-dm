@@ -22,3 +22,10 @@
 photon-app/node_modules
 photon-app/dist
 photon-app/src-tauri/gen
+
+# Browser extension build artifacts and private signing keys
+extension/node_modules
+extension/dist
+extension/*.pem
+extension/*.key
+*.pem
