@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime};
 
 use futures_util::StreamExt;
 use rand::Rng;
-use reqwest::header::{CONTENT_RANGE, RANGE, RETRY_AFTER};
+use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, RETRY_AFTER};
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::watch;
 use tracing::{debug, warn};
@@ -14,6 +14,7 @@ use crate::error::DownloadError;
 use crate::plan::SegmentSpec;
 use crate::probe::parse_content_range;
 use crate::progress::{ProgressTracker, SegmentState};
+use crate::sidecar::CheckpointTracker;
 use crate::writer::PartWriter;
 
 /// Maximum number of retries per segment after the initial attempt.
@@ -38,19 +39,42 @@ pub enum ControlSignal {
     Abort,
 }
 
+/// Validator expectations attached to range requests for detecting remote file changes.
+#[derive(Debug, Clone, Default)]
+pub struct ResumeValidators {
+    /// Value sent in the `If-Range` HTTP header (strong ETag or Last-Modified), if any.
+    pub if_range: Option<String>,
+    /// Expected `ETag` header value from the initial probe/sidecar.
+    pub expected_etag: Option<String>,
+    /// Expected `Last-Modified` header value from the initial probe/sidecar.
+    pub expected_last_modified: Option<String>,
+    /// Whether this transfer is resuming previously written bytes.
+    pub is_resuming: bool,
+}
+
 /// Downloads a single byte range segment with strict `206` / `Content-Range` verification and retries.
-pub async fn run_segment(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_segment(
     client: Client,
     url: Url,
     spec: SegmentSpec,
+    initial_written_up_to: u64,
     total_size: u64,
+    validators: ResumeValidators,
     writer: PartWriter,
     tracker: ProgressTracker,
+    checkpoint: CheckpointTracker,
     mut ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<u64, DownloadError> {
-    let mut current = spec.start;
+    let mut current = initial_written_up_to.clamp(spec.start, spec.end.saturating_add(1));
     let end = spec.end;
     let mut retries_used: u32 = 0;
+
+    if current > end {
+        tracker.set_segment_state(spec.id, SegmentState::Completed);
+        debug!(segment = spec.id, "segment already complete from sidecar");
+        return Ok(spec.len());
+    }
 
     tracker.set_segment_state(spec.id, SegmentState::Active);
 
@@ -68,8 +92,13 @@ pub async fn run_segment(
             "requesting segment range"
         );
 
+        let mut req = client.get(url.clone()).header(RANGE, &range_header);
+        if let Some(if_range) = &validators.if_range {
+            req = req.header(IF_RANGE, if_range);
+        }
+
         let send_res = tokio::select! {
-            res = client.get(url.clone()).header(RANGE, &range_header).send() => Some(res),
+            res = req.send() => Some(res),
             _ = wait_for_stop(&mut ctrl_rx) => None,
         };
 
@@ -113,6 +142,14 @@ pub async fn run_segment(
 
         if status == StatusCode::OK {
             tracker.set_segment_state(spec.id, SegmentState::Failed);
+            if validators.is_resuming || validators.if_range.is_some() {
+                return Err(DownloadError::RemoteFileChanged {
+                    reason: format!(
+                        "server returned HTTP 200 instead of 206 for segment {} (If-Range mismatch or range rejected)",
+                        spec.id
+                    ),
+                });
+            }
             return Err(DownloadError::RangeNotHonored {
                 segment_id: spec.id,
             });
@@ -126,7 +163,19 @@ pub async fn run_segment(
             });
         }
 
-        if let Err(err) = validate_content_range(spec.id, &resp, current, end, Some(total_size)) {
+        if let Err(err) = check_response_validators(&resp, &validators) {
+            tracker.set_segment_state(spec.id, SegmentState::Failed);
+            return Err(err);
+        }
+
+        if let Err(err) = validate_content_range(
+            spec.id,
+            &resp,
+            current,
+            end,
+            Some(total_size),
+            validators.is_resuming,
+        ) {
             tracker.set_segment_state(spec.id, SegmentState::Failed);
             return Err(err);
         }
@@ -167,6 +216,7 @@ pub async fn run_segment(
                         return Err(err);
                     }
                     current += chunk_len;
+                    checkpoint.record_written_up_to(spec.id, current);
                     tracker.record_bytes(spec.id, chunk_len);
                 }
                 Some(Err(err)) => {
@@ -238,19 +288,34 @@ pub async fn run_segment(
 
 /// Downloads a file over a single HTTP connection, supporting unknown content length
 /// and servers without `Range` support.
-pub async fn run_single(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_single(
     client: Client,
     url: Url,
     total_size: Option<u64>,
     accept_ranges: bool,
+    initial_written_up_to: u64,
+    validators: ResumeValidators,
     writer: PartWriter,
     tracker: ProgressTracker,
+    checkpoint: CheckpointTracker,
     mut ctrl_rx: watch::Receiver<ControlSignal>,
 ) -> Result<u64, DownloadError> {
     const SEG_ID: usize = 0;
 
-    let mut current: u64 = 0;
+    let mut current: u64 = initial_written_up_to;
     let mut retries_used: u32 = 0;
+
+    if let Some(total) = total_size
+        && current >= total
+    {
+        tracker.set_segment_state(SEG_ID, SegmentState::Completed);
+        debug!(
+            written = current,
+            "single-connection file already complete from sidecar"
+        );
+        return Ok(current);
+    }
 
     tracker.set_segment_state(SEG_ID, SegmentState::Active);
 
@@ -264,6 +329,7 @@ pub async fn run_single(
         if current > 0 && !accept_ranges {
             current = 0;
             writer.set_len(0).await?;
+            checkpoint.record_written_up_to(SEG_ID, 0);
             tracker.reset_segment_bytes(SEG_ID);
         }
 
@@ -274,6 +340,9 @@ pub async fn run_single(
                 _ => format!("bytes={current}-"),
             };
             req = req.header(RANGE, range_header);
+            if let Some(if_range) = &validators.if_range {
+                req = req.header(IF_RANGE, if_range);
+            }
         }
 
         let send_res = tokio::select! {
@@ -322,6 +391,12 @@ pub async fn run_single(
         if resuming_with_range {
             if status == StatusCode::OK {
                 tracker.set_segment_state(SEG_ID, SegmentState::Failed);
+                if validators.is_resuming || validators.if_range.is_some() {
+                    return Err(DownloadError::RemoteFileChanged {
+                        reason: "server returned HTTP 200 instead of 206 on range resume"
+                            .to_owned(),
+                    });
+                }
                 return Err(DownloadError::RangeNotHonored { segment_id: SEG_ID });
             }
             if status != StatusCode::PARTIAL_CONTENT {
@@ -331,10 +406,19 @@ pub async fn run_single(
                     url: url.to_string(),
                 });
             }
+            if let Err(err) = check_response_validators(&resp, &validators) {
+                tracker.set_segment_state(SEG_ID, SegmentState::Failed);
+                return Err(err);
+            }
             let validation = match total_size {
-                Some(total) if total > 0 => {
-                    validate_content_range(SEG_ID, &resp, current, total - 1, Some(total))
-                }
+                Some(total) if total > 0 => validate_content_range(
+                    SEG_ID,
+                    &resp,
+                    current,
+                    total - 1,
+                    Some(total),
+                    validators.is_resuming,
+                ),
                 _ => validate_content_range_start(SEG_ID, &resp, current),
             };
             if let Err(err) = validation {
@@ -385,6 +469,7 @@ pub async fn run_single(
                         return Err(err);
                     }
                     current += chunk_len;
+                    checkpoint.record_written_up_to(SEG_ID, current);
                     tracker.record_bytes(SEG_ID, chunk_len);
                 }
                 Some(Err(err)) => {
@@ -426,12 +511,48 @@ pub async fn run_single(
     Ok(current)
 }
 
+fn check_response_validators(
+    resp: &Response,
+    validators: &ResumeValidators,
+) -> Result<(), DownloadError> {
+    if let Some(expected_etag) = &validators.expected_etag
+        && let Some(actual_etag) = resp
+            .headers()
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && actual_etag != expected_etag
+    {
+        return Err(DownloadError::RemoteFileChanged {
+            reason: format!("ETag changed from {expected_etag} to {actual_etag}"),
+        });
+    }
+
+    if let Some(expected_lm) = &validators.expected_last_modified
+        && let Some(actual_lm) = resp
+            .headers()
+            .get(LAST_MODIFIED)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        && actual_lm != expected_lm
+    {
+        return Err(DownloadError::RemoteFileChanged {
+            reason: format!("Last-Modified changed from {expected_lm} to {actual_lm}"),
+        });
+    }
+
+    Ok(())
+}
+
 fn validate_content_range(
     segment_id: usize,
     resp: &Response,
     expected_start: u64,
     expected_end: u64,
     expected_total: Option<u64>,
+    is_resuming: bool,
 ) -> Result<(), DownloadError> {
     let expected_desc = match expected_total {
         Some(total) => format!("bytes {expected_start}-{expected_end}/{total}"),
@@ -458,12 +579,22 @@ fn validate_content_range(
         });
     };
 
-    let total_matches = match (expected_total, total) {
-        (Some(exp), Some(act)) => exp == act,
-        (Some(_), None) | (None, _) => true,
-    };
+    if let (Some(exp), Some(act)) = (expected_total, total)
+        && exp != act
+    {
+        if is_resuming {
+            return Err(DownloadError::RemoteFileChanged {
+                reason: format!("remote size changed from {exp} to {act} bytes"),
+            });
+        }
+        return Err(DownloadError::InvalidContentRange {
+            segment_id,
+            expected: expected_desc,
+            actual: raw.to_owned(),
+        });
+    }
 
-    if start != expected_start || end != expected_end || !total_matches {
+    if start != expected_start || end != expected_end {
         return Err(DownloadError::InvalidContentRange {
             segment_id,
             expected: expected_desc,
