@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/photon-engine",
+    "crates/photon-core",
     "crates/photon-cli",
 ]
 
@@ -30,4 +31,10 @@ indicatif = "0.17"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 axum = "0.8"
 sha2 = "0.10"
+sha1 = "0.10"
+md-5 = "0.10"
+rusqlite = { version = "0.32", features = ["bundled"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+libc = "0.2"
 tempfile = "3"
