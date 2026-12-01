@@ -42,6 +42,9 @@ pub struct CoreConfig {
     pub timeout: Duration,
     /// How frequently the scheduler re-evaluates queue schedule windows.
     pub schedule_tick: Duration,
+    /// Whether to start the background queue scheduler loop (default: `true`).
+    /// Set to `false` for short-lived embedded CLI commands that only mutate or inspect state.
+    pub start_scheduler: bool,
 }
 
 impl CoreConfig {
@@ -56,6 +59,7 @@ impl CoreConfig {
             min_segment_size: photon_engine::DEFAULT_MIN_SEGMENT_SIZE,
             timeout: photon_engine::DEFAULT_TIMEOUT,
             schedule_tick: DEFAULT_SCHEDULE_TICK,
+            start_scheduler: true,
         }
     }
 }
@@ -173,8 +177,10 @@ impl Manager {
 
         let manager = Self { inner };
         manager.run_startup_recovery()?;
-        manager.spawn_scheduler_loop(config.schedule_tick, shutdown_rx);
-        manager.wake_scheduler();
+        if config.start_scheduler {
+            manager.spawn_scheduler_loop(config.schedule_tick, shutdown_rx);
+            manager.wake_scheduler();
+        }
 
         Ok(manager)
     }
