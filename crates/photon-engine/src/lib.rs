@@ -46,7 +46,7 @@ pub use crate::host_limits::{
 };
 pub use crate::limiter::SpeedLimiter;
 pub use crate::plan::{DownloadPlan, SegmentSpec};
-pub use crate::probe::ProbeResult;
+pub use crate::probe::{ProbeResult, sanitize_filename};
 pub use crate::progress::{DownloadStatus, ProgressEvent, SegmentProgress, SegmentState};
 pub use crate::sidecar::{
     CHECKPOINT_INTERVAL, ResumeInfo, SIDECAR_VERSION, SidecarConfig, SidecarSegment, SidecarState,
@@ -56,7 +56,7 @@ pub use crate::sidecar::{
 use crate::coordinator::SegmentCoordinator;
 use crate::limiter::CompositeLimiter;
 use crate::plan::build_plan;
-use crate::probe::{part_path, probe_url, resolve_unique_path, sanitize_filename};
+use crate::probe::{part_path, probe_url, resolve_unique_path};
 use crate::progress::ProgressTracker;
 use crate::segment::{
     ControlSignal, ResumeValidators, SegmentRunOutcome, run_dynamic_segment, run_single,
