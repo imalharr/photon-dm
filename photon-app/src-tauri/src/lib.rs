@@ -341,6 +341,8 @@ pub fn run(initial_urls: Vec<String>) {
             commands::open_file,
             commands::open_folder,
             commands::read_urls_from_file,
+            commands::check_disk_space,
+            commands::stream_torrent_video,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

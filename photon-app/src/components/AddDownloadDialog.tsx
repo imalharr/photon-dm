@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { FileUp, FolderOpen, RefreshCw, X } from "lucide-react";
-import { api } from "../api/tauri";
+import { api, isTauriRuntime } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import {
   ALL_CATEGORIES,
   CATEGORY_LABELS,
   type AddDownloadInput,
   type Category,
+  type DiskSpaceInfo,
   type ProbeUrlOutcome,
 } from "../types";
 import { formatBytes, parseHeaderLines, parseUrlLines } from "../utils/format";
@@ -30,8 +31,30 @@ export function AddDownloadDialog() {
 
   const [probing, setProbing] = useState(false);
   const [probeResults, setProbeResults] = useState<ProbeUrlOutcome[]>([]);
+  const [diskInfo, setDiskInfo] = useState<DiskSpaceInfo | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!isOpen || !isTauriRuntime()) {
+      setDiskInfo(null);
+      return;
+    }
+    const targetDir = folder.trim() || settings?.default_download_dir || "";
+    if (!targetDir) return;
+    let cancelled = false;
+    void api
+      .checkDiskSpace(targetDir)
+      .then((info) => {
+        if (!cancelled) setDiskInfo(info);
+      })
+      .catch(() => {
+        if (!cancelled) setDiskInfo(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, folder, settings?.default_download_dir]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -196,7 +219,7 @@ export function AddDownloadDialog() {
                   onClick={() => void handlePickTorrents()}
                 >
                   <FileUp size={12} aria-hidden="true" />
-                  Choose .torrent file
+                  Import file
                 </button>
                 <button
                   type="button"
@@ -261,6 +284,23 @@ export function AddDownloadDialog() {
                 Browse
               </button>
             </div>
+            {diskInfo && (() => {
+              const totalNeeded = probeResults.reduce(
+                (sum, r) => sum + (r.info?.size ?? 0),
+                0,
+              );
+              const lowSpace =
+                totalNeeded > 0 && totalNeeded > diskInfo.available_bytes;
+              return (
+                <div
+                  className={`disk-preflight mono ${lowSpace ? "warn" : ""}`}
+                >
+                  {lowSpace
+                    ? `Insufficient disk space: need ${formatBytes(totalNeeded)}, only ${formatBytes(diskInfo.available_bytes)} free on destination drive`
+                    : `${formatBytes(diskInfo.available_bytes)} free on destination drive`}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="form-row-3">

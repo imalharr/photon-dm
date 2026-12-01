@@ -23,7 +23,8 @@ use crate::models::{
 };
 use crate::post_action::{PostActionExecutor, SystemPostActionExecutor};
 use crate::schedule::{Clock, QueueSchedule, SystemClock};
-use crate::torrent::{self, TorrentEngine};
+use crate::torrent::{self, TorrentEngine, TorrentStreamInfo};
+use crate::unpack;
 
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const DEFAULT_SCHEDULE_TICK: Duration = Duration::from_secs(1);
@@ -1021,6 +1022,15 @@ impl Manager {
         Ok(())
     }
 
+    /// Returns a loopback HTTP stream URL for playing a video file inside an active torrent.
+    pub async fn torrent_stream_info(&self, id: &str) -> Result<TorrentStreamInfo, CoreError> {
+        self.inner
+            .torrent_engine
+            .stream_info(id)
+            .await
+            .map_err(CoreError::InvalidState)
+    }
+
     /// Returns all currently learned per-host connection limits `(host, max_connections)`.
     #[must_use]
     pub fn list_host_limits(&self) -> Vec<(String, usize)> {
@@ -1226,7 +1236,7 @@ impl Manager {
 
         tokio::spawn(async move {
             let started = tokio::select! {
-                res = manager.inner.torrent_engine.start(&dl_url, &dl_dir) => Some(res),
+                res = manager.inner.torrent_engine.start(&dl_id, &dl_url, &dl_dir) => Some(res),
                 () = stop_notify.notified() => None,
             };
 
@@ -1284,7 +1294,11 @@ impl Manager {
                 if let Some(reason) = stop_reason {
                     match reason {
                         StopReason::UserCancel => {
-                            manager.inner.torrent_engine.delete(torrent_id, false).await;
+                            manager
+                                .inner
+                                .torrent_engine
+                                .delete(&dl_id, torrent_id, false)
+                                .await;
                         }
                         StopReason::UserPause
                         | StopReason::SchedulePause
@@ -1360,6 +1374,31 @@ impl Manager {
                         None,
                     );
                     manager.emit_download_updated(&dl_id);
+                    if let Some(ref name) = last_name {
+                        let (auto_unpack, delete_after) = {
+                            let rt = manager.lock_runtime();
+                            (
+                                rt.settings.auto_unpack,
+                                rt.settings.delete_archive_after_unpack,
+                            )
+                        };
+                        if auto_unpack {
+                            let unpack_path = dl_dir.join(name);
+                            if unpack_path.is_file() {
+                                tokio::spawn(async move {
+                                    if let Err(err) =
+                                        unpack::unpack_archive(&unpack_path, delete_after).await
+                                    {
+                                        warn!(
+                                            path = %unpack_path.display(),
+                                            error = %err,
+                                            "auto-unpack failed"
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    }
                     manager.check_queue_completed(&final_queue_id);
                     manager.wake_scheduler();
                     return;
@@ -1671,6 +1710,32 @@ impl Manager {
                         rt.memory_cookies.remove(&dl_id);
                     }
                     manager.emit_download_updated(&dl_id);
+                    if matches!(
+                        final_state,
+                        DownloadState::Completed | DownloadState::Verified
+                    ) {
+                        let (auto_unpack, delete_after) = {
+                            let rt = manager.lock_runtime();
+                            (
+                                rt.settings.auto_unpack,
+                                rt.settings.delete_archive_after_unpack,
+                            )
+                        };
+                        if auto_unpack {
+                            let unpack_path = final_path.clone();
+                            tokio::spawn(async move {
+                                if let Err(err) =
+                                    unpack::unpack_archive(&unpack_path, delete_after).await
+                                {
+                                    warn!(
+                                        path = %unpack_path.display(),
+                                        error = %err,
+                                        "auto-unpack failed"
+                                    );
+                                }
+                            });
+                        }
+                    }
                     manager.check_queue_completed(&final_queue_id);
                 }
                 Err(DownloadError::Paused) => {

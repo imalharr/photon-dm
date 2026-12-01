@@ -527,6 +527,47 @@ pub fn read_urls_from_file(path: String) -> Result<Vec<String>, String> {
     svc_read_urls_from_file(Path::new(&path))
 }
 
+#[tauri::command]
+pub fn check_disk_space(path: String) -> Result<photon_core::DiskSpaceInfo, String> {
+    photon_core::check_disk_space(Path::new(&path))
+}
+
+#[tauri::command]
+pub async fn stream_torrent_video(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<photon_core::TorrentStreamInfo, String> {
+    let info = state
+        .manager
+        .torrent_stream_info(&id)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = Command::new("cmd")
+            .args(["/C", "start", "", &info.url])
+            .spawn();
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let launched = Command::new("mpv")
+            .arg(&info.url)
+            .spawn()
+            .or_else(|_| Command::new("vlc").arg(&info.url).spawn())
+            .or_else(|_| Command::new("xdg-open").arg(&info.url).spawn());
+        if let Err(err) = launched {
+            return Err(format!(
+                "stream ready at {} but failed to launch player (install mpv or vlc): {err}",
+                info.url
+            ));
+        }
+    }
+
+    Ok(info)
+}
+
 #[cfg(test)]
 mod tests {
     use photon_core::{CoreConfig, DAYS_ALL, Manager};
@@ -683,7 +724,7 @@ mod tests {
     fn settings_roundtrip_persists_core_and_ui_fields() {
         let (_tmp, state) = test_state();
         let mut settings = svc_get_settings(&state);
-        assert_eq!(settings.theme, ThemeMode::Dark);
+        assert_eq!(settings.theme, ThemeMode::System);
         assert!(!settings.clipboard_watcher);
         assert_eq!(settings.language, "en");
 

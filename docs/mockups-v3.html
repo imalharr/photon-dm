@@ -1,0 +1,937 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Photon — Refined Ledger & Console Mockup</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; }
+
+    :root[data-theme="light"] {
+      color-scheme: light;
+      --stage-bg: #dedad0;
+      --bg-chrome: #ebe8e0;
+      --bg-canvas: #f7f6f2;
+      --bg-tray: #e6e3da;
+      --bg-drawer: #efede6;
+      --bg-hover: #f1efe8;
+      --bg-selected: #eae7de;
+      --bg-track: #dcd8cd;
+      --border: rgba(24, 23, 20, 0.10);
+      --border-strong: rgba(24, 23, 20, 0.22);
+      --ink-1: #181715;
+      --ink-2: #59564f;
+      --ink-3: #837f76;
+      --accent: #d94324;
+      --accent-soft: rgba(217, 67, 36, 0.12);
+      --cta-bg: #181715;
+      --cta-fg: #f7f6f2;
+      --cta-hover: #2c2a26;
+      --ok: #1b7347;
+      --err: #b82c1e;
+      --shadow-drawer: 12px 0 36px rgba(24, 23, 20, 0.14);
+    }
+
+    :root[data-theme="dark"] {
+      color-scheme: dark;
+      --stage-bg: #0f0e0d;
+      --bg-chrome: #181715;
+      --bg-canvas: #1d1b18;
+      --bg-tray: #151412;
+      --bg-drawer: #1a1815;
+      --bg-hover: #23201c;
+      --bg-selected: #27241f;
+      --bg-track: #2e2a24;
+      --border: rgba(235, 228, 214, 0.08);
+      --border-strong: rgba(235, 228, 214, 0.18);
+      --ink-1: #ece7dd;
+      --ink-2: #9e978b;
+      --ink-3: #6e685e;
+      --accent: #e85d3f;
+      --accent-soft: rgba(232, 93, 63, 0.16);
+      --cta-bg: #ece7dd;
+      --cta-fg: #151412;
+      --cta-hover: #ffffff;
+      --ok: #46b87d;
+      --err: #e06154;
+      --shadow-drawer: 16px 0 44px rgba(0, 0, 0, 0.55);
+    }
+
+    ::selection { background: var(--accent); color: #fff; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--stage-bg);
+      color: var(--ink-1);
+      font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+      font-size: 13px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+      transition: background-color 180ms ease;
+    }
+
+    .mono {
+      font-family: "IBM Plex Mono", ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Outer preview bar */
+    .preview-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 24px;
+      background: #141311;
+      color: #d8d2c6;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 12px;
+    }
+    .preview-controls { display: flex; gap: 8px; align-items: center; }
+    .preview-btn {
+      height: 28px;
+      padding: 0 11px;
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      border-radius: 4px;
+      background: transparent;
+      color: #cfc9bd;
+      font-family: inherit;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .preview-btn:hover { color: #fff; border-color: rgba(255, 255, 255, 0.32); }
+    .preview-btn.active { background: #ece7dd; color: #141311; border-color: #ece7dd; font-weight: 500; }
+
+    /* App window stage */
+    .stage {
+      padding: 28px 24px 48px;
+      display: flex;
+      justify-content: center;
+    }
+
+    .app-window {
+      position: relative;
+      width: 1280px;
+      max-width: 100%;
+      height: 780px;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg-canvas);
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.24);
+    }
+
+    /* Top header */
+    .app-header {
+      height: 52px;
+      padding: 0 20px;
+      background: var(--bg-chrome);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+      z-index: 20;
+    }
+
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .sidebar-toggle {
+      width: 32px;
+      height: 32px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-2);
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+    }
+    .sidebar-toggle:hover,
+    .sidebar-toggle[aria-expanded="true"] {
+      background: var(--bg-hover);
+      border-color: var(--border);
+      color: var(--ink-1);
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 15px;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      color: var(--ink-1);
+      margin-right: 12px;
+    }
+
+    .top-nav {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .top-nav button {
+      height: 30px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-2);
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 400;
+      cursor: pointer;
+    }
+    .top-nav button:hover { color: var(--ink-1); background: var(--bg-hover); }
+    .top-nav button.active {
+      color: var(--ink-1);
+      font-weight: 500;
+      background: var(--bg-selected);
+    }
+
+    .header-right {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .search-input {
+      height: 32px;
+      width: 210px;
+      padding: 0 10px;
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      background: var(--bg-canvas);
+      color: var(--ink-1);
+      font-family: inherit;
+      font-size: 12.5px;
+    }
+    .search-input::placeholder { color: var(--ink-3); }
+    .search-input:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+
+    .btn {
+      height: 32px;
+      padding: 0 12px;
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-1);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover { background: var(--bg-hover); }
+
+    .btn-primary {
+      background: var(--cta-bg);
+      border-color: var(--cta-bg);
+      color: var(--cta-fg);
+    }
+    .btn-primary:hover { background: var(--cta-hover); border-color: var(--cta-hover); }
+
+    /* Hover edge sensor + Slide-over sidebar drawer */
+    .drawer-hotspot {
+      position: absolute;
+      top: 52px;
+      left: 0;
+      bottom: 0;
+      width: 14px;
+      z-index: 30;
+    }
+
+    .sidebar-drawer {
+      position: absolute;
+      top: 52px;
+      left: 0;
+      bottom: 0;
+      width: 236px;
+      background: var(--bg-drawer);
+      border-right: 1px solid var(--border-strong);
+      box-shadow: var(--shadow-drawer);
+      z-index: 35;
+      display: flex;
+      flex-direction: column;
+      padding: 12px 10px;
+      transform: translateX(-100%);
+      opacity: 0;
+      pointer-events: none;
+      transition: transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 140ms ease;
+    }
+
+    .sidebar-drawer.open {
+      transform: translateX(0);
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    .drawer-group { display: flex; flex-direction: column; gap: 2px; }
+    .drawer-group + .drawer-group {
+      margin-top: 16px;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+    }
+    .drawer-label {
+      padding: 0 10px 6px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--ink-3);
+    }
+    .drawer-item {
+      height: 32px;
+      padding: 0 10px;
+      border: 0;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--ink-2);
+      font-family: inherit;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      cursor: pointer;
+      text-align: left;
+    }
+    .drawer-item:hover { background: var(--bg-hover); color: var(--ink-1); }
+    .drawer-item.active {
+      background: var(--bg-selected);
+      color: var(--ink-1);
+      font-weight: 500;
+    }
+    .drawer-count {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11.5px;
+      color: var(--ink-3);
+      font-variant-numeric: tabular-nums;
+    }
+    .drawer-footer {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    /* Main Ledger */
+    .ledger-wrap {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .ledger-head {
+      display: grid;
+      grid-template-columns: minmax(260px, 1fr) 112px 124px 124px 92px;
+      align-items: center;
+      height: 36px;
+      padding: 0 28px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg-canvas);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink-3);
+      flex-shrink: 0;
+    }
+    .col-r { text-align: right; }
+
+    .ledger-body {
+      flex: 1;
+      overflow-y: auto;
+    }
+
+    .ledger-row {
+      padding: 14px 28px 12px;
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      transition: background-color 80ms ease;
+    }
+    .ledger-row:hover { background: var(--bg-hover); }
+    .ledger-row.selected { background: var(--bg-selected); }
+
+    .ledger-grid {
+      display: grid;
+      grid-template-columns: minmax(260px, 1fr) 112px 124px 124px 92px;
+      align-items: baseline;
+      gap: 8px;
+    }
+
+    .row-name {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--ink-1);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .row-sub {
+      display: flex;
+      gap: 14px;
+      margin-top: 3px;
+      font-size: 12px;
+      color: var(--ink-3);
+    }
+
+    .row-size { font-size: 12.5px; color: var(--ink-2); }
+    .row-rate { font-size: 12.5px; color: var(--accent); font-weight: 500; }
+    .row-rate.idle { color: var(--ink-3); font-weight: 400; }
+    .row-status { font-size: 12.5px; color: var(--ink-2); }
+    .row-status.ok { color: var(--ok); font-weight: 500; }
+    .row-status.err { color: var(--err); font-weight: 500; }
+    .row-pct { font-size: 12.5px; color: var(--ink-1); }
+
+    .row-line {
+      height: 2px;
+      background: var(--bg-track);
+      margin-top: 10px;
+      border-radius: 1px;
+      overflow: hidden;
+    }
+    .row-line > i {
+      display: block;
+      height: 100%;
+      background: var(--accent);
+    }
+    .row-line > i.ok { background: var(--ok); }
+    .row-line > i.err { background: var(--err); }
+
+    /* Bottom Studio Console Tray */
+    .console-tray {
+      height: 224px;
+      background: var(--bg-tray);
+      border-top: 1px solid var(--border-strong);
+      padding: 18px 28px 16px;
+      display: grid;
+      grid-template-columns: 360px 1fr 200px;
+      gap: 32px;
+      flex-shrink: 0;
+    }
+
+    .tray-title {
+      margin: 0;
+      font-size: 14px;
+      font-weight: 500;
+      color: var(--ink-1);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tray-subtitle {
+      margin-top: 2px;
+      font-size: 12px;
+      color: var(--accent);
+    }
+    .tray-subtitle.ok { color: var(--ok); }
+
+    .tray-kv {
+      margin: 14px 0 0;
+      display: grid;
+      grid-template-columns: 74px 1fr;
+      row-gap: 7px;
+      column-gap: 10px;
+      font-size: 12px;
+    }
+    .tray-kv dt { color: var(--ink-3); }
+    .tray-kv dd {
+      margin: 0;
+      color: var(--ink-1);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    /* Center visual moment: Speed graph + Section-divided status bar directly below */
+    .tray-center {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-width: 0;
+    }
+    .tray-graph-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      font-size: 12px;
+      color: var(--ink-2);
+    }
+    .tray-graph-peak {
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+    .tray-svg {
+      width: 100%;
+      height: 82px;
+      display: block;
+    }
+
+    .seg-bar-wrap {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+    .seg-bar-head {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--ink-3);
+    }
+    .seg-bar {
+      display: grid;
+      grid-template-columns: repeat(16, 1fr);
+      gap: 3px;
+      height: 10px;
+    }
+    .seg-cell {
+      background: var(--bg-track);
+      border-radius: 1.5px;
+      overflow: hidden;
+    }
+    .seg-cell > i {
+      display: block;
+      height: 100%;
+      background: var(--accent);
+    }
+    .seg-cell > i.ok { background: var(--ok); }
+
+    /* Right column: actions + speed cap */
+    .tray-actions {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .tray-btn-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .tray-btn-stack .btn { width: 100%; }
+
+    .tray-cap {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      color: var(--ink-3);
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+    }
+    .tray-cap select {
+      height: 26px;
+      padding: 0 8px;
+      border: 1px solid var(--border-strong);
+      border-radius: 4px;
+      background: var(--bg-canvas);
+      color: var(--ink-1);
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11.5px;
+    }
+  </style>
+</head>
+<body>
+  <div class="preview-bar">
+    <span>Photon — Unified Ledger &amp; Bottom Console (hover left edge or click menu icon for sidebar)</span>
+    <div class="preview-controls">
+      <button class="preview-btn active" id="btn-light">Light · Anodized Stone</button>
+      <button class="preview-btn" id="btn-dark">Dark · Moody Warm Slate</button>
+      <button class="preview-btn" id="btn-drawer">Toggle sidebar</button>
+    </div>
+  </div>
+
+  <main class="stage">
+    <div class="app-window" id="app-window">
+      <!-- Left-edge hover trigger -->
+      <div class="drawer-hotspot" id="drawer-hotspot" aria-hidden="true"></div>
+
+      <!-- Hover / Click Slide-over Sidebar -->
+      <aside class="sidebar-drawer" id="sidebar-drawer" aria-label="Filters and navigation">
+        <div class="drawer-group">
+          <button class="drawer-item active"><span>All downloads</span><span class="drawer-count">5</span></button>
+          <button class="drawer-item"><span>Downloading</span><span class="drawer-count">2</span></button>
+          <button class="drawer-item"><span>Queued</span><span class="drawer-count">1</span></button>
+          <button class="drawer-item"><span>Completed</span><span class="drawer-count">1</span></button>
+          <button class="drawer-item"><span>Failed</span><span class="drawer-count">1</span></button>
+        </div>
+
+        <div class="drawer-group">
+          <div class="drawer-label">Queues</div>
+          <button class="drawer-item"><span>Default</span><span class="drawer-count">4</span></button>
+          <button class="drawer-item"><span>Night schedule</span><span class="drawer-count">1</span></button>
+        </div>
+
+        <div class="drawer-group">
+          <div class="drawer-label">Categories</div>
+          <button class="drawer-item"><span>Video</span><span class="drawer-count">0</span></button>
+          <button class="drawer-item"><span>Audio</span><span class="drawer-count">0</span></button>
+          <button class="drawer-item"><span>Documents</span><span class="drawer-count">1</span></button>
+          <button class="drawer-item"><span>Archives</span><span class="drawer-count">1</span></button>
+          <button class="drawer-item"><span>Programs</span><span class="drawer-count">1</span></button>
+          <button class="drawer-item"><span>Disk images</span><span class="drawer-count">2</span></button>
+          <button class="drawer-item"><span>Other</span><span class="drawer-count">0</span></button>
+        </div>
+
+        <div class="drawer-footer">
+          <button class="drawer-item"><span>Queue manager</span></button>
+          <button class="drawer-item"><span>Settings</span></button>
+        </div>
+      </aside>
+
+      <!-- Top Header -->
+      <header class="app-header">
+        <div class="header-left">
+          <button class="sidebar-toggle" id="sidebar-toggle" aria-label="Toggle sidebar" aria-expanded="false" title="Sidebar (hover left edge or click)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <line x1="9" y1="4" x2="9" y2="20" />
+            </svg>
+          </button>
+
+          <div class="brand">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M2 12h7l5-6h8M9 12h13M9 12l5 6h8" />
+            </svg>
+            <span>Photon</span>
+          </div>
+
+          <nav class="top-nav" aria-label="Primary views">
+            <button class="active">Downloads</button>
+            <button>Queues</button>
+            <button>Settings</button>
+          </nav>
+        </div>
+
+        <div class="header-right">
+          <input class="search-input" type="text" placeholder="Filter by name or source" aria-label="Filter downloads" />
+          <button class="btn">Add download file</button>
+          <button class="btn btn-primary">Add download</button>
+        </div>
+      </header>
+
+      <!-- Main Ledger -->
+      <div class="ledger-wrap">
+        <div class="ledger-head">
+          <span>Name</span>
+          <span class="col-r">Size</span>
+          <span class="col-r">Speed</span>
+          <span class="col-r">Status</span>
+          <span class="col-r">Progress</span>
+        </div>
+
+        <div class="ledger-body" id="ledger-body">
+          <div class="ledger-row selected" data-idx="0">
+            <div class="ledger-grid">
+              <div>
+                <div class="row-name">ubuntu-26.04-desktop-amd64.iso</div>
+                <div class="row-sub">
+                  <span>releases.ubuntu.com</span>
+                  <span class="mono">12 connections</span>
+                  <span>Default queue</span>
+                </div>
+              </div>
+              <span class="row-size mono col-r">5.97 GiB</span>
+              <span class="row-rate mono col-r">21.4 MiB/s</span>
+              <span class="row-status mono col-r">2m 51s left</span>
+              <span class="row-pct mono col-r">40%</span>
+            </div>
+            <div class="row-line"><i style="width:40%"></i></div>
+          </div>
+
+          <div class="ledger-row" data-idx="1">
+            <div class="ledger-grid">
+              <div>
+                <div class="row-name">NFS_Hot_Pursuit_Remastered_Repack</div>
+                <div class="row-sub">
+                  <span>BitTorrent swarm</span>
+                  <span class="mono">18 peers</span>
+                  <span>Default queue</span>
+                </div>
+              </div>
+              <span class="row-size mono col-r">14.90 GiB</span>
+              <span class="row-rate mono col-r">14.8 MiB/s</span>
+              <span class="row-status mono col-r">7m 40s left</span>
+              <span class="row-pct mono col-r">54%</span>
+            </div>
+            <div class="row-line"><i style="width:54%"></i></div>
+          </div>
+
+          <div class="ledger-row" data-idx="2">
+            <div class="ledger-grid">
+              <div>
+                <div class="row-name">archlinux-2026.12.01-x86_64.iso</div>
+                <div class="row-sub">
+                  <span>mirror.rackspace.com</span>
+                  <span>SHA-256 verified</span>
+                  <span class="mono">14:02</span>
+                </div>
+              </div>
+              <span class="row-size mono col-r">1.38 GiB</span>
+              <span class="row-rate idle mono col-r">—</span>
+              <span class="row-status ok col-r">Verified</span>
+              <span class="row-pct mono col-r">100%</span>
+            </div>
+            <div class="row-line"><i class="ok" style="width:100%"></i></div>
+          </div>
+
+          <div class="ledger-row" data-idx="3">
+            <div class="ledger-grid">
+              <div>
+                <div class="row-name">blender-4.4.0-linux-x64.tar.xz</div>
+                <div class="row-sub">
+                  <span>download.blender.org</span>
+                  <span>Night schedule (01:00–07:00)</span>
+                </div>
+              </div>
+              <span class="row-size mono col-r">1.07 GiB</span>
+              <span class="row-rate idle mono col-r">—</span>
+              <span class="row-status col-r">Queued</span>
+              <span class="row-pct mono col-r">0%</span>
+            </div>
+            <div class="row-line"><i style="width:0%"></i></div>
+          </div>
+
+          <div class="ledger-row" data-idx="4">
+            <div class="ledger-grid">
+              <div>
+                <div class="row-name">report-q4-final.pdf</div>
+                <div class="row-sub">
+                  <span>files.internal.example</span>
+                  <span>Server returned HTTP 403 Forbidden</span>
+                </div>
+              </div>
+              <span class="row-size mono col-r">8.20 MiB</span>
+              <span class="row-rate idle mono col-r">—</span>
+              <span class="row-status err col-r">Failed</span>
+              <span class="row-pct mono col-r">0%</span>
+            </div>
+            <div class="row-line"><i class="err" style="width:100%"></i></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom Studio Console Tray -->
+      <footer class="console-tray">
+        <div>
+          <h2 class="tray-title" id="tray-title">ubuntu-26.04-desktop-amd64.iso</h2>
+          <div class="tray-subtitle mono" id="tray-sub">Downloading, 40.3% — 2.41 of 5.97 GiB</div>
+          <dl class="tray-kv">
+            <dt>Source</dt><dd class="mono" id="tray-src">https://releases.ubuntu.com/26.04/ubuntu-26.04-desktop-amd64.iso</dd>
+            <dt>Save to</dt><dd class="mono" id="tray-dir">~/Downloads/Disk Images</dd>
+            <dt>Resume</dt><dd id="tray-resume">Supported, ETag verified</dd>
+            <dt>Checksum</dt><dd class="mono" id="tray-check">None set</dd>
+          </dl>
+        </div>
+
+        <div class="tray-center">
+          <div>
+            <div class="tray-graph-head">
+              <span>Speed, last 60 seconds</span>
+              <span class="tray-graph-peak mono" id="tray-peak">21.4 MiB/s now  /  24.8 MiB/s peak</span>
+            </div>
+            <svg class="tray-svg" viewBox="0 0 540 82" preserveAspectRatio="none">
+              <line x1="0" y1="81" x2="540" y2="81" stroke="var(--border)" stroke-width="1" />
+              <line x1="0" y1="41" x2="540" y2="41" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 4" />
+              <polyline id="tray-poly" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"
+                points="0,72 36,64 72,58 108,46 144,50 180,38 216,32 252,36 288,24 324,28 360,20 396,24 432,18 468,21 504,16 540,19" />
+            </svg>
+          </div>
+
+          <div class="seg-bar-wrap">
+            <div class="seg-bar-head">
+              <span id="seg-label">Connection segments (12 active)</span>
+              <span class="mono" id="seg-meta">16 byte lanes</span>
+            </div>
+            <div class="seg-bar" id="seg-bar"></div>
+          </div>
+        </div>
+
+        <div class="tray-actions">
+          <div class="tray-btn-stack">
+            <button class="btn btn-primary" id="tray-primary">Pause transfer</button>
+            <button class="btn">Open folder</button>
+            <button class="btn">Copy source link</button>
+          </div>
+          <div class="tray-cap">
+            <span>Speed cap</span>
+            <select aria-label="Global speed cap">
+              <option>Unlimited</option>
+              <option>5 MiB/s</option>
+              <option>10 MiB/s</option>
+              <option>25 MiB/s</option>
+            </select>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </main>
+
+  <script>
+    const ITEMS = [
+      {
+        title: "ubuntu-26.04-desktop-amd64.iso",
+        sub: "Downloading, 40.3% — 2.41 of 5.97 GiB",
+        ok: false,
+        src: "https://releases.ubuntu.com/26.04/ubuntu-26.04-desktop-amd64.iso",
+        dir: "~/Downloads/Disk Images",
+        resume: "Supported, ETag verified",
+        check: "None set",
+        peak: "21.4 MiB/s now  /  24.8 MiB/s peak",
+        segLabel: "Connection segments (12 active)",
+        segMeta: "16 byte lanes",
+        cta: "Pause transfer",
+        segs: [100,100,85,100,65,100,45,30,70,20,15,40,0,10,0,0],
+        poly: "0,72 36,64 72,58 108,46 144,50 180,38 216,32 252,36 288,24 324,28 360,20 396,24 432,18 468,21 504,16 540,19"
+      },
+      {
+        title: "NFS_Hot_Pursuit_Remastered_Repack",
+        sub: "Downloading via BitTorrent, 54.5% — 8.12 of 14.90 GiB",
+        ok: false,
+        src: "magnet:?xt=urn:btih:7f92c81a4e90b3f2...",
+        dir: "~/Downloads/Programs",
+        resume: "Piece-verified fastresume",
+        check: "SHA-1 piece hashes",
+        peak: "14.8 MiB/s now  /  19.2 MiB/s peak",
+        segLabel: "Torrent piece map (18 peers)",
+        segMeta: "16 piece groups",
+        cta: "Pause transfer",
+        segs: [100,100,100,100,100,100,100,100,65,0,0,0,0,0,0,0],
+        poly: "0,74 36,68 72,54 108,60 144,44 180,48 216,36 252,40 288,32 324,35 360,28 396,34 432,26 468,30 504,24 540,27"
+      },
+      {
+        title: "archlinux-2026.12.01-x86_64.iso",
+        sub: "Verified, 100% — 1.38 GiB",
+        ok: true,
+        src: "https://mirror.rackspace.com/archlinux/iso/2026.12.01/archlinux.iso",
+        dir: "~/Downloads/Disk Images",
+        resume: "Completed at 14:02",
+        check: "sha256:b1a2562be56e...625eb",
+        peak: "Finished  /  28.4 MiB/s avg",
+        segLabel: "All segments verified",
+        segMeta: "16 / 16 complete",
+        cta: "Open file",
+        segs: [100,100,100,100,100,100,100,100,100,100,100,100,100,100,100,100],
+        poly: "0,81 540,81"
+      },
+      {
+        title: "blender-4.4.0-linux-x64.tar.xz",
+        sub: "Queued in Night schedule — waits for 01:00",
+        ok: false,
+        src: "https://download.blender.org/release/Blender4.4/blender-4.4.0-linux-x64.tar.xz",
+        dir: "~/Downloads/Archives",
+        resume: "Pending probe",
+        check: "None set",
+        peak: "Idle",
+        segLabel: "Waiting for schedule window",
+        segMeta: "0 / 16 lanes",
+        cta: "Start now",
+        segs: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+        poly: "0,81 540,81"
+      },
+      {
+        title: "report-q4-final.pdf",
+        sub: "Failed — Server returned HTTP 403 Forbidden",
+        ok: false,
+        src: "https://files.internal.example/reports/report-q4-final.pdf",
+        dir: "~/Downloads/Documents",
+        resume: "Requires fresh session cookies",
+        check: "None set",
+        peak: "Stopped",
+        segLabel: "Transfer interrupted",
+        segMeta: "0 / 16 lanes",
+        cta: "Retry transfer",
+        segs: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0],
+        poly: "0,81 540,81"
+      }
+    ];
+
+    function renderItem(idx) {
+      const item = ITEMS[idx];
+      document.getElementById("tray-title").textContent = item.title;
+      const subEl = document.getElementById("tray-sub");
+      subEl.textContent = item.sub;
+      subEl.classList.toggle("ok", item.ok);
+      document.getElementById("tray-src").textContent = item.src;
+      document.getElementById("tray-dir").textContent = item.dir;
+      document.getElementById("tray-resume").textContent = item.resume;
+      document.getElementById("tray-check").textContent = item.check;
+      document.getElementById("tray-peak").textContent = item.peak;
+      document.getElementById("seg-label").textContent = item.segLabel;
+      document.getElementById("seg-meta").textContent = item.segMeta;
+      document.getElementById("tray-primary").textContent = item.cta;
+      document.getElementById("tray-poly").setAttribute("points", item.poly);
+      const bar = document.getElementById("seg-bar");
+      bar.innerHTML = "";
+      item.segs.forEach((pct) => {
+        const cell = document.createElement("div");
+        cell.className = "seg-cell";
+        const fill = document.createElement("i");
+        fill.style.width = pct + "%";
+        if (item.ok) fill.className = "ok";
+        cell.appendChild(fill);
+        bar.appendChild(cell);
+      });
+    }
+
+    document.querySelectorAll(".ledger-row").forEach((row) => {
+      row.addEventListener("click", () => {
+        document.querySelectorAll(".ledger-row").forEach(r => r.classList.remove("selected"));
+        row.classList.add("selected");
+        renderItem(Number(row.dataset.idx));
+      });
+    });
+
+    // Hover + Click sidebar drawer
+    const drawer = document.getElementById("sidebar-drawer");
+    const hotspot = document.getElementById("drawer-hotspot");
+    const toggleBtn = document.getElementById("sidebar-toggle");
+    let pinned = false;
+
+    function setDrawer(open) {
+      drawer.classList.toggle("open", open);
+      toggleBtn.setAttribute("aria-expanded", String(open));
+    }
+
+    hotspot.addEventListener("mouseenter", () => setDrawer(true));
+    toggleBtn.addEventListener("mouseenter", () => setDrawer(true));
+    drawer.addEventListener("mouseleave", () => { if (!pinned) setDrawer(false); });
+    toggleBtn.addEventListener("click", () => {
+      pinned = !pinned;
+      setDrawer(pinned);
+    });
+    document.getElementById("btn-drawer").addEventListener("click", () => {
+      pinned = !pinned;
+      setDrawer(pinned);
+    });
+
+    // Theme switcher
+    const root = document.documentElement;
+    const btnLight = document.getElementById("btn-light");
+    const btnDark = document.getElementById("btn-dark");
+    function setTheme(theme) {
+      root.setAttribute("data-theme", theme);
+      btnLight.classList.toggle("active", theme === "light");
+      btnDark.classList.toggle("active", theme === "dark");
+    }
+    btnLight.addEventListener("click", () => setTheme("light"));
+    btnDark.addEventListener("click", () => setTheme("dark"));
+
+    renderItem(0);
+
+    const params = new URLSearchParams(location.search);
+    if (params.get("theme") === "dark") setTheme("dark");
+    if (params.get("drawer") === "open") { pinned = true; setDrawer(true); }
+  </script>
+</body>
+</html>

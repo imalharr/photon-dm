@@ -31,6 +31,8 @@ interface AppStoreState {
   lastSelectedId: string | null;
   addDialogOpen: boolean;
   addDialogInitialUrls: string;
+  sidebarOpen: boolean;
+  consoleCollapsed: boolean;
   errorBanner: string | null;
 
   refreshAll: () => Promise<void>;
@@ -45,6 +47,10 @@ interface AppStoreState {
   clearSelection: () => void;
   openAddDialog: (initialUrls?: string) => void;
   closeAddDialog: () => void;
+  toggleSidebar: () => void;
+  closeSidebar: () => void;
+  toggleConsole: () => void;
+  setConsoleCollapsed: (collapsed: boolean) => void;
   setSettings: (settings: AppSettings) => void;
   setErrorBanner: (msg: string | null) => void;
 }
@@ -64,6 +70,8 @@ export const useAppStore = create<AppStoreState>((set) => ({
   lastSelectedId: null,
   addDialogOpen: false,
   addDialogInitialUrls: "",
+  sidebarOpen: false,
+  consoleCollapsed: false,
   errorBanner: null,
 
   refreshAll: async () => {
@@ -303,6 +311,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
       return {
         selectedIds: [id],
         lastSelectedId: id,
+        consoleCollapsed: false,
       };
     }),
 
@@ -316,6 +325,14 @@ export const useAppStore = create<AppStoreState>((set) => ({
 
   closeAddDialog: () =>
     set({ addDialogOpen: false, addDialogInitialUrls: "" }),
+
+  toggleSidebar: () => set((s) => ({ sidebarOpen: !s.sidebarOpen })),
+
+  closeSidebar: () => set({ sidebarOpen: false }),
+
+  toggleConsole: () => set((s) => ({ consoleCollapsed: !s.consoleCollapsed })),
+
+  setConsoleCollapsed: (consoleCollapsed) => set({ consoleCollapsed }),
 
   setSettings: (settings) => set({ settings }),
 

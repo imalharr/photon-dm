@@ -13,12 +13,7 @@ import {
 } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
-import type {
-  DownloadRecord,
-  SegmentSnapshot,
-  SidebarFilter,
-  SortColumn,
-} from "../types";
+import type { DownloadRecord, SidebarFilter, SortColumn } from "../types";
 import {
   displayName,
   formatBytes,
@@ -31,17 +26,7 @@ import {
   statusLabel,
 } from "../utils/format";
 
-const SORT_COLUMNS: { id: SortColumn; label: string }[] = [
-  { id: "name", label: "Name" },
-  { id: "size", label: "Size" },
-  { id: "progress", label: "Progress" },
-  { id: "speed", label: "Speed" },
-  { id: "eta", label: "ETA" },
-  { id: "status", label: "Status" },
-  { id: "added", label: "Added" },
-];
-
-const ROW_HEIGHT = 76;
+const ROW_HEIGHT = 74;
 
 function matchesFilter(dl: DownloadRecord, filter: SidebarFilter): boolean {
   if (filter.kind === "queue") return dl.queue_id === filter.queueId;
@@ -65,65 +50,13 @@ function matchesFilter(dl: DownloadRecord, filter: SidebarFilter): boolean {
   }
 }
 
-function RowSegmentStrip({
-  segments,
-  totalSize,
-  pct,
-  status,
-}: {
-  segments: SegmentSnapshot[];
-  totalSize: number | null;
-  pct: number;
-  status: string;
-}) {
-  const isOk = status === "completed" || status === "verified";
-  const isErr = status === "failed" || status === "checksum_mismatch";
-
-  if (segments.length > 0) {
-    const total =
-      totalSize && totalSize > 0
-        ? totalSize
-        : segments.reduce(
-            (acc, s) => acc + (s.end !== null ? s.end - s.start + 1 : 1),
-            0,
-          );
-    return (
-      <div className="row-seg-strip" aria-hidden="true">
-        {segments.map((seg) => {
-          const segLen =
-            seg.end !== null ? Math.max(1, seg.end - seg.start + 1) : 1;
-          const segPct = Math.min(100, (seg.bytes_done / segLen) * 100);
-          const flexGrow = total > 0 ? segLen / total : 1 / segments.length;
-          return (
-            <div key={seg.id} className="row-seg-slot" style={{ flexGrow }}>
-              <div
-                className={`row-seg-fill ${isOk ? "is-ok" : isErr ? "is-err" : ""}`}
-                style={{ width: `${segPct}%` }}
-              />
-            </div>
-          );
-        })}
-      </div>
-    );
+function sourceHost(dl: DownloadRecord): string {
+  if (isTorrentDownload(dl)) return "BitTorrent swarm";
+  try {
+    return new URL(dl.final_url ?? dl.url).hostname;
+  } catch {
+    return dl.url;
   }
-
-  const slotCount = 8;
-  const filledUnits = (pct / 100) * slotCount;
-  return (
-    <div className="row-seg-strip" aria-hidden="true">
-      {Array.from({ length: slotCount }, (_, i) => {
-        const slotFill = Math.max(0, Math.min(1, filledUnits - i)) * 100;
-        return (
-          <div key={i} className="row-seg-slot" style={{ flex: 1 }}>
-            <div
-              className={`row-seg-fill ${isOk ? "is-ok" : isErr ? "is-err" : ""}`}
-              style={{ width: `${slotFill}%` }}
-            />
-          </div>
-        );
-      })}
-    </div>
-  );
 }
 
 interface ContextMenuState {
@@ -227,7 +160,7 @@ export function DownloadsTable() {
       selectRow(record.id, visibleIds, { shift: false, ctrl: false });
     }
     const maxX = Math.max(8, window.innerWidth - 210);
-    const maxY = Math.max(8, window.innerHeight - 320);
+    const maxY = Math.max(8, window.innerHeight - 340);
     setContextMenu({
       x: Math.min(e.clientX, maxX),
       y: Math.min(e.clientY, maxY),
@@ -247,90 +180,65 @@ export function DownloadsTable() {
     return map;
   }, [queues]);
 
-  const buildMetaLine = (dl: DownloadRecord): string => {
-    const metrics = metricsById[dl.id];
-    const speed = metrics?.speed_bps ?? 0;
-    const conns = metrics?.active_connections ?? 0;
-    const torrent = isTorrentDownload(dl);
-    const qName = queueNameById.get(dl.queue_id) ?? "Default";
-
-    if (dl.status === "downloading" || dl.status === "probing") {
-      const parts: string[] = [];
-      if (dl.size !== null) {
-        parts.push(`${formatBytes(dl.bytes_done)} of ${formatBytes(dl.size)}`);
-      } else if (dl.bytes_done > 0) {
-        parts.push(formatBytes(dl.bytes_done));
-      } else {
-        parts.push(torrent ? "Fetching torrent metadata..." : "Probing...");
-      }
-      if (speed > 0) parts.push(formatSpeed(speed));
-      const eta = formatEta(dl.bytes_done, dl.size, speed);
-      if (eta !== "--") parts.push(`${eta} left`);
-      if (conns > 0) {
-        parts.push(
-          torrent
-            ? `${conns} ${conns === 1 ? "peer" : "peers"}`
-            : `${conns} ${conns === 1 ? "connection" : "connections"}`,
-        );
-      }
-      if (torrent) parts.push("Torrent");
-      return parts.join(" · ");
-    }
-
-    if (dl.status === "completed" || dl.status === "verified") {
-      const parts: string[] = [formatBytes(dl.size ?? dl.bytes_done)];
-      parts.push(dl.status === "verified" ? "Checksum verified" : "Completed");
-      if (dl.finished_at) parts.push(`finished ${formatTimestamp(dl.finished_at)}`);
-      if (dl.file_missing) parts.push("missing on disk");
-      return parts.join(" · ");
-    }
-
-    if (dl.status === "failed" || dl.status === "checksum_mismatch") {
-      const reason = dl.error ? `Failed: ${dl.error}` : statusLabel(dl.status);
-      const sizeStr =
-        dl.size !== null
-          ? `${formatBytes(dl.bytes_done)} of ${formatBytes(dl.size)}`
-          : formatBytes(dl.bytes_done);
-      return `${reason} · ${sizeStr}`;
-    }
-
-    const parts: string[] = [`${qName} queue`];
-    if (dl.size !== null) parts.push(formatBytes(dl.size));
-    parts.push(statusLabel(dl.status));
-    if (torrent) parts.push("Torrent");
-    return parts.join(" · ");
+  const renderSortIcon = (col: SortColumn) => {
+    if (sortColumn !== col) return null;
+    return sortDirection === "asc" ? (
+      <ArrowUp size={11} aria-hidden="true" />
+    ) : (
+      <ArrowDown size={11} aria-hidden="true" />
+    );
   };
 
   return (
-    <div className="table-pane">
+    <div className="ledger-wrap">
       {rows.length > 0 && (
-        <div className="sort-strip" role="row" aria-label="Sort downloads">
-          <span className="sort-strip-label">Sort</span>
-          {SORT_COLUMNS.map((col) => {
-            const isSorted = sortColumn === col.id;
-            return (
-              <button
-                key={col.id}
-                type="button"
-                className={`sort-pill ${isSorted ? "active" : ""}`}
-                onClick={() => toggleSort(col.id)}
-              >
-                <span>{col.label}</span>
-                {isSorted &&
-                  (sortDirection === "asc" ? (
-                    <ArrowUp size={11} aria-hidden="true" />
-                  ) : (
-                    <ArrowDown size={11} aria-hidden="true" />
-                  ))}
-              </button>
-            );
-          })}
+        <div className="ledger-head" role="row">
+          <button
+            type="button"
+            className="ledger-sort-btn"
+            onClick={() => toggleSort("name")}
+          >
+            <span>Name</span>
+            {renderSortIcon("name")}
+          </button>
+          <button
+            type="button"
+            className="ledger-sort-btn col-r"
+            onClick={() => toggleSort("size")}
+          >
+            <span>Size</span>
+            {renderSortIcon("size")}
+          </button>
+          <button
+            type="button"
+            className="ledger-sort-btn col-r"
+            onClick={() => toggleSort("speed")}
+          >
+            <span>Speed</span>
+            {renderSortIcon("speed")}
+          </button>
+          <button
+            type="button"
+            className="ledger-sort-btn col-r"
+            onClick={() => toggleSort("status")}
+          >
+            <span>Status</span>
+            {renderSortIcon("status")}
+          </button>
+          <button
+            type="button"
+            className="ledger-sort-btn col-r"
+            onClick={() => toggleSort("progress")}
+          >
+            <span>Progress</span>
+            {renderSortIcon("progress")}
+          </button>
         </div>
       )}
 
       <div
         ref={scrollContainerRef}
-        className="table-body-scroll"
+        className="ledger-body"
         role="grid"
         aria-label="Downloads list"
       >
@@ -338,16 +246,18 @@ export function DownloadsTable() {
           <div className="empty-state">
             <h2 className="empty-state-title">No downloads yet</h2>
             <p className="empty-state-copy">
-              Click Add, drop a link or .torrent file onto this window, or let the
-              browser extension send downloads here.
+              Add a link, drop a .torrent file onto this window, or let the browser
+              extension send transfers here.
             </p>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => openAddDialog("")}
-            >
-              Add download
-            </button>
+            <div className="empty-state-actions">
+              <button
+                type="button"
+                className="btn btn-primary"
+                onClick={() => openAddDialog("")}
+              >
+                Add download
+              </button>
+            </div>
           </div>
         ) : (
           <div
@@ -364,10 +274,25 @@ export function DownloadsTable() {
               const name = displayName(dl);
               const pct = progressPercent(dl);
               const metrics = metricsById[dl.id];
+              const speed = metrics?.speed_bps ?? 0;
+              const conns = metrics?.active_connections ?? 0;
+              const torrent = isTorrentDownload(dl);
+              const qName = queueNameById.get(dl.queue_id) ?? "Default";
               const isFinished =
                 dl.status === "completed" ||
                 dl.status === "verified" ||
                 dl.status === "checksum_mismatch";
+              const isOk = dl.status === "completed" || dl.status === "verified";
+              const isErr =
+                dl.status === "failed" ||
+                dl.status === "checksum_mismatch" ||
+                dl.status === "auth_required";
+              const eta = formatEta(dl.bytes_done, dl.size, speed);
+
+              const statusDisplay =
+                dl.status === "downloading" && eta !== "--"
+                  ? `${eta} left`
+                  : statusLabel(dl.status);
 
               return (
                 <div
@@ -375,7 +300,7 @@ export function DownloadsTable() {
                   role="row"
                   aria-selected={isSelected}
                   tabIndex={0}
-                  className={`dl-row ${isSelected ? "selected" : ""}`}
+                  className={`ledger-row ${isSelected ? "selected" : ""}`}
                   style={{
                     transform: `translateY(${vRow.start}px)`,
                     height: ROW_HEIGHT,
@@ -402,20 +327,70 @@ export function DownloadsTable() {
                   }}
                   onContextMenu={(e) => openContextMenu(e, dl)}
                 >
-                  <div className="dl-row-top">
-                    <span className="dl-row-name" title={name}>
-                      {name}
+                  <div className="ledger-grid">
+                    <div className="ledger-name-col">
+                      <div className="row-name" title={name}>
+                        {name}
+                      </div>
+                      <div className="row-sub">
+                        <span>{sourceHost(dl)}</span>
+                        {dl.error ? (
+                          <span className="row-sub-err" title={dl.error}>
+                            {dl.error}
+                          </span>
+                        ) : (
+                          <>
+                            {conns > 0 && (
+                              <span className="mono">
+                                {conns}{" "}
+                                {torrent
+                                  ? conns === 1
+                                    ? "peer"
+                                    : "peers"
+                                  : conns === 1
+                                    ? "connection"
+                                    : "connections"}
+                              </span>
+                            )}
+                            {isOk && dl.finished_at ? (
+                              <span className="mono">
+                                {formatTimestamp(dl.finished_at)}
+                              </span>
+                            ) : (
+                              <span>{qName} queue</span>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    <span className="row-size mono col-r">
+                      {formatBytes(dl.size)}
+                    </span>
+
+                    <span
+                      className={`row-rate mono col-r ${speed <= 0 ? "idle" : ""}`}
+                    >
+                      {speed > 0 ? formatSpeed(speed) : "—"}
+                    </span>
+
+                    <span
+                      className={`row-status col-r ${isOk ? "ok" : isErr ? "err" : ""}`}
+                    >
+                      {statusDisplay}
+                    </span>
+
+                    <span className="row-pct mono col-r">
+                      {pct.toFixed(0)}%
                     </span>
                   </div>
-                  <div className="dl-row-meta" title={buildMetaLine(dl)}>
-                    {buildMetaLine(dl)}
+
+                  <div className="row-line" aria-hidden="true">
+                    <i
+                      className={isOk ? "ok" : isErr ? "err" : ""}
+                      style={{ width: `${isErr ? 100 : pct}%` }}
+                    />
                   </div>
-                  <RowSegmentStrip
-                    segments={metrics?.segments ?? []}
-                    totalSize={dl.size}
-                    pct={pct}
-                    status={dl.status}
-                  />
                 </div>
               );
             })}
@@ -430,6 +405,26 @@ export function DownloadsTable() {
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={(e) => e.stopPropagation()}
         >
+          {isTorrentDownload(contextMenu.record) &&
+            (contextMenu.record.status === "downloading" ||
+              contextMenu.record.status === "completed") && (
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  const id = contextMenu.record.id;
+                  setContextMenu(null);
+                  void runAction(async () => {
+                    await api.streamTorrentVideo(id);
+                  });
+                }}
+              >
+                <Play size={13} aria-hidden="true" />
+                Stream video
+              </button>
+            )}
+
           {contextMenu.record.status === "completed" ||
           contextMenu.record.status === "verified" ? (
             <button

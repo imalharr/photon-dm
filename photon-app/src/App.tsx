@@ -22,21 +22,35 @@ export function App() {
   const openAddDialog = useAppStore((s) => s.openAddDialog);
   const clearSelection = useAppStore((s) => s.clearSelection);
   const addDialogOpen = useAppStore((s) => s.addDialogOpen);
+  const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
+  const closeSidebar = useAppStore((s) => s.closeSidebar);
 
   const [draggingOver, setDraggingOver] = useState(false);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !addDialogOpen && activeView === "downloads") {
-        clearSelection();
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+      if (e.key === "[" && !inInput && !addDialogOpen && activeView === "downloads") {
+        e.preventDefault();
+        toggleSidebar();
+        return;
+      }
+      if (e.key === "Escape" && !addDialogOpen) {
+        if (sidebarOpen) {
+          closeSidebar();
+        } else if (activeView === "downloads") {
+          clearSelection();
+        }
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [addDialogOpen, activeView, clearSelection]);
+  }, [addDialogOpen, activeView, sidebarOpen, toggleSidebar, closeSidebar, clearSelection]);
 
   useEffect(() => {
-    const theme = settings?.theme ?? "dark";
+    const theme = settings?.theme ?? "system";
     document.documentElement.setAttribute("data-theme", theme);
   }, [settings?.theme]);
 
@@ -174,7 +188,7 @@ export function App() {
 
       <div className="app-body">
         <Sidebar />
-        <main className="workspace">
+        <main className="workspace workspace-column">
           {activeView === "downloads" && (
             <>
               <DownloadsTable />

@@ -5,11 +5,13 @@ import type {
   AddDownloadInput,
   AppSettings,
   CoreEventBatch,
+  DiskSpaceInfo,
   DownloadRecord,
   HostLimitItem,
   PostAction,
   ProbeUrlOutcome,
   QueueRecord,
+  TorrentStreamInfo,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -76,6 +78,10 @@ export const api = {
   openFolder: (path: string) => invoke<void>("open_folder", { path }),
   readUrlsFromFile: (path: string) =>
     invoke<string[]>("read_urls_from_file", { path }),
+  checkDiskSpace: (path: string) =>
+    invoke<DiskSpaceInfo>("check_disk_space", { path }),
+  streamTorrentVideo: (id: string) =>
+    invoke<TorrentStreamInfo>("stream_torrent_video", { id }),
 
   pickDirectory: async (defaultPath?: string): Promise<string | null> => {
     if (!isTauriRuntime()) return null;
@@ -93,7 +99,10 @@ export const api = {
       directory: false,
       multiple: true,
       defaultPath,
-      filters: [{ name: "Torrent files", extensions: ["torrent"] }],
+      filters: [
+        { name: "Torrents and URL lists", extensions: ["torrent", "txt"] },
+        { name: "Torrent files", extensions: ["torrent"] },
+      ],
     });
     if (Array.isArray(selected)) {
       return selected.filter((item): item is string => typeof item === "string");

@@ -118,6 +118,8 @@ export interface AppSettings {
   auto_resume_on_startup: boolean;
   keep_cookies_for_resume: boolean;
   allow_power_actions: boolean;
+  auto_unpack?: boolean;
+  delete_archive_after_unpack?: boolean;
   category_dirs: Record<Category, string>;
   start_minimized_to_tray: boolean;
   close_to_tray: boolean;
@@ -159,6 +161,18 @@ export interface AddDownloadInput {
 export interface HostLimitItem {
   host: string;
   max_connections: number;
+}
+
+export interface DiskSpaceInfo {
+  checked_path: string;
+  available_bytes: number;
+  total_bytes: number;
+}
+
+export interface TorrentStreamInfo {
+  url: string;
+  filename: string;
+  size: number;
 }
 
 export type CoreEvent =

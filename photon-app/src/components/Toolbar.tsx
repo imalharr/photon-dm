@@ -1,27 +1,18 @@
-import { Search } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 
-const SPEED_PRESETS: { label: string; bytesPerSec: number }[] = [
-  { label: "Unlimited", bytesPerSec: 0 },
-  { label: "256 KiB/s", bytesPerSec: 256 * 1024 },
-  { label: "512 KiB/s", bytesPerSec: 512 * 1024 },
-  { label: "1 MiB/s", bytesPerSec: 1024 * 1024 },
-  { label: "2 MiB/s", bytesPerSec: 2 * 1024 * 1024 },
-  { label: "5 MiB/s", bytesPerSec: 5 * 1024 * 1024 },
-  { label: "10 MiB/s", bytesPerSec: 10 * 1024 * 1024 },
-  { label: "25 MiB/s", bytesPerSec: 25 * 1024 * 1024 },
-  { label: "50 MiB/s", bytesPerSec: 50 * 1024 * 1024 },
-];
-
 export function Toolbar() {
+  const activeView = useAppStore((s) => s.activeView);
+  const setActiveView = useAppStore((s) => s.setActiveView);
+  const sidebarOpen = useAppStore((s) => s.sidebarOpen);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
+  const closeSidebar = useAppStore((s) => s.closeSidebar);
   const selectedIds = useAppStore((s) => s.selectedIds);
   const downloads = useAppStore((s) => s.downloads);
   const settings = useAppStore((s) => s.settings);
   const searchQuery = useAppStore((s) => s.searchQuery);
   const setSearchQuery = useAppStore((s) => s.setSearchQuery);
   const openAddDialog = useAppStore((s) => s.openAddDialog);
-  const setSettings = useAppStore((s) => s.setSettings);
   const setErrorBanner = useAppStore((s) => s.setErrorBanner);
 
   const selectedRecords = downloads.filter((d) => selectedIds.includes(d.id));
@@ -33,13 +24,6 @@ export function Toolbar() {
   const canResume = selectedRecords.some(
     (d) =>
       d.status === "paused" || d.status === "failed" || d.status === "auth_required",
-  );
-  const canCancel = selectedRecords.some(
-    (d) =>
-      d.status === "downloading" ||
-      d.status === "probing" ||
-      d.status === "queued" ||
-      d.status === "paused",
   );
 
   const runOnSelected = async (
@@ -62,16 +46,27 @@ export function Toolbar() {
     }
   };
 
-  const currentLimit = settings?.global_speed_limit ?? 0;
-  const hasPresetMatch = SPEED_PRESETS.some((p) => p.bytesPerSec === currentLimit);
-
-  const handleSpeedLimitChange = async (value: string) => {
-    const bps = Number(value);
-    if (!Number.isFinite(bps) || bps < 0) return;
+  const handleImportFile = async () => {
     try {
-      await api.setGlobalSpeedLimit(bps);
-      if (settings) {
-        setSettings({ ...settings, global_speed_limit: bps });
+      const picked = await api.pickTorrentFiles(
+        settings?.default_download_dir || undefined,
+      );
+      if (picked.length === 0) return;
+      const collected: string[] = [];
+      for (const path of picked) {
+        if (/\.torrent$/i.test(path)) {
+          collected.push(path);
+        } else {
+          try {
+            const urls = await api.readUrlsFromFile(path);
+            collected.push(...urls);
+          } catch {
+            // Ignore unreadable file
+          }
+        }
+      }
+      if (collected.length > 0) {
+        openAddDialog(collected.join("\n"));
       }
     } catch (err) {
       setErrorBanner(String(err));
@@ -80,109 +75,145 @@ export function Toolbar() {
 
   return (
     <header className="toolbar" role="toolbar" aria-label="Download actions">
-      <span className="wordmark">Photon</span>
-      <div className="toolbar-divider" />
+      <div className="header-left">
+        <button
+          type="button"
+          className="sidebar-toggle"
+          aria-label="Toggle filter sidebar"
+          aria-expanded={sidebarOpen}
+          title="Filter sidebar ([)"
+          onClick={toggleSidebar}
+        >
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.75"
+            strokeLinecap="round"
+            aria-hidden="true"
+          >
+            <rect x="3" y="4" width="18" height="16" rx="2" />
+            <line x1="9" y1="4" x2="9" y2="20" />
+          </svg>
+        </button>
 
-      <div className="toolbar-group">
+        <div className="brand">
+          <svg
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            aria-hidden="true"
+          >
+            <path d="M2 12h7l5-6h8M9 12h13M9 12l5 6h8" />
+          </svg>
+          <span className="wordmark">Photon</span>
+        </div>
+
+        <nav className="top-nav" aria-label="Primary views">
+          <button
+            type="button"
+            className={activeView === "downloads" ? "active" : ""}
+            onClick={() => setActiveView("downloads")}
+          >
+            Downloads
+          </button>
+          <button
+            type="button"
+            className={activeView === "queues" ? "active" : ""}
+            onClick={() => {
+              closeSidebar();
+              setActiveView("queues");
+            }}
+          >
+            Queues
+          </button>
+          <button
+            type="button"
+            className={activeView === "settings" ? "active" : ""}
+            onClick={() => {
+              closeSidebar();
+              setActiveView("settings");
+            }}
+          >
+            Settings
+          </button>
+        </nav>
+
+        {activeView === "downloads" && hasSelection && (
+          <div className="toolbar-selection-actions">
+            {canPause && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void runOnSelected(
+                    (id) => api.pauseDownload(id),
+                    (s) => s === "downloading" || s === "probing" || s === "queued",
+                  )
+                }
+              >
+                Pause
+              </button>
+            )}
+            {canResume && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() =>
+                  void runOnSelected(
+                    (id) => api.resumeDownload(id),
+                    (s) =>
+                      s === "paused" || s === "failed" || s === "auth_required",
+                  )
+                }
+              >
+                Resume
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() =>
+                void runOnSelected((id) => api.removeDownload(id, false))
+              }
+            >
+              Remove
+            </button>
+          </div>
+        )}
+      </div>
+
+      <div className="header-right">
+        {activeView === "downloads" && (
+          <input
+            type="text"
+            className="search-input"
+            aria-label="Search downloads"
+            placeholder="Filter by name or source"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+          />
+        )}
+        <button
+          type="button"
+          className="btn"
+          title="Import .torrent or URL list file"
+          onClick={() => void handleImportFile()}
+        >
+          Import file
+        </button>
         <button
           type="button"
           className="btn btn-primary"
           onClick={() => openAddDialog("")}
         >
-          Add
+          Add download
         </button>
-
-        <button
-          type="button"
-          className="btn"
-          disabled={!canPause}
-          onClick={() =>
-            void runOnSelected(
-              (id) => api.pauseDownload(id),
-              (s) => s === "downloading" || s === "probing" || s === "queued",
-            )
-          }
-          title="Pause selected"
-        >
-          Pause
-        </button>
-
-        <button
-          type="button"
-          className="btn"
-          disabled={!canResume}
-          onClick={() =>
-            void runOnSelected(
-              (id) => api.resumeDownload(id),
-              (s) => s === "paused" || s === "failed" || s === "auth_required",
-            )
-          }
-          title="Resume selected"
-        >
-          Resume
-        </button>
-
-        <button
-          type="button"
-          className="btn"
-          disabled={!canCancel}
-          onClick={() =>
-            void runOnSelected(
-              (id) => api.cancelDownload(id),
-              (s) =>
-                s === "downloading" ||
-                s === "probing" ||
-                s === "queued" ||
-                s === "paused",
-            )
-          }
-          title="Cancel selected"
-        >
-          Cancel
-        </button>
-
-        <button
-          type="button"
-          className="btn btn-danger"
-          disabled={!hasSelection}
-          onClick={() => void runOnSelected((id) => api.removeDownload(id, false))}
-          title="Remove selected from list"
-        >
-          Remove
-        </button>
-      </div>
-
-      <div className="toolbar-spacer" />
-
-      <label className="speed-control">
-        <span>Speed cap</span>
-        <select
-          aria-label="Global speed limit"
-          value={String(currentLimit)}
-          onChange={(e) => void handleSpeedLimitChange(e.target.value)}
-        >
-          {!hasPresetMatch && (
-            <option value={String(currentLimit)}>
-              {Math.round(currentLimit / 1024)} KiB/s
-            </option>
-          )}
-          {SPEED_PRESETS.map((p) => (
-            <option key={p.bytesPerSec} value={String(p.bytesPerSec)}>
-              {p.label}
-            </option>
-          ))}
-        </select>
-      </label>
-
-      <div className="search-box">
-        <Search size={14} aria-hidden="true" />
-        <input
-          type="text"
-          aria-label="Search downloads"
-          placeholder="Filter by name or URL"
-          value={searchQuery}
-          onChange={(e) => setSearchQuery(e.target.value)}
-        />
       </div>
     </header>
   );

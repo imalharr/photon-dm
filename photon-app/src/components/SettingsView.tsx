@@ -210,6 +210,33 @@ export function SettingsView() {
         <label className="checkbox-row">
           <input
             type="checkbox"
+            checked={Boolean(draft.auto_unpack)}
+            onChange={(e) => {
+              const next = e.target.checked;
+              updateField("auto_unpack", next);
+              if (!next) {
+                updateField("delete_archive_after_unpack", false);
+              }
+            }}
+          />
+          <span>Auto-unpack completed archives (.zip, .tar.*, .7z, .rar) into a subfolder</span>
+        </label>
+
+        <label className="checkbox-row" style={{ paddingLeft: 22 }}>
+          <input
+            type="checkbox"
+            disabled={!draft.auto_unpack}
+            checked={Boolean(draft.delete_archive_after_unpack)}
+            onChange={(e) =>
+              updateField("delete_archive_after_unpack", e.target.checked)
+            }
+          />
+          <span>Delete original archive file after successful extraction</span>
+        </label>
+
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
             checked={draft.start_minimized_to_tray}
             onChange={(e) =>
               updateField("start_minimized_to_tray", e.target.checked)

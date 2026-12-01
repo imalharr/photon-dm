@@ -13,12 +13,12 @@ use tracing::warn;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeMode {
-    /// Dark theme (default).
-    #[default]
+    /// Moody warm dark theme.
     Dark,
-    /// Light theme.
+    /// Light anodized stone theme.
     Light,
-    /// Follow system `prefers-color-scheme`.
+    /// Follow system `prefers-color-scheme` (default).
+    #[default]
     System,
 }
 
@@ -57,7 +57,7 @@ impl UiSettings {
             start_minimized_to_tray: false,
             close_to_tray: true,
             notifications_enabled: true,
-            theme: ThemeMode::Dark,
+            theme: ThemeMode::System,
             clipboard_watcher: false,
             language: "en".to_owned(),
         }
@@ -137,6 +137,12 @@ pub struct AppSettings {
     pub keep_cookies_for_resume: bool,
     /// Allow suspend/poweroff queue post-completion actions.
     pub allow_power_actions: bool,
+    /// Automatically extract completed archives into a clean subfolder (off by default).
+    #[serde(default)]
+    pub auto_unpack: bool,
+    /// Delete the original archive after successful auto-unpack (off by default).
+    #[serde(default)]
+    pub delete_archive_after_unpack: bool,
     /// Per-category destination folders keyed by category string (`video`, `audio`, ...).
     pub category_dirs: BTreeMap<Category, String>,
     /// Start minimized to the system tray.
@@ -169,6 +175,8 @@ impl AppSettings {
             auto_resume_on_startup: core.auto_resume_on_startup,
             keep_cookies_for_resume: core.keep_cookies_for_resume,
             allow_power_actions: core.allow_power_actions,
+            auto_unpack: core.auto_unpack,
+            delete_archive_after_unpack: core.delete_archive_after_unpack,
             category_dirs,
             start_minimized_to_tray: ui.start_minimized_to_tray,
             close_to_tray: ui.close_to_tray,
@@ -207,6 +215,8 @@ impl AppSettings {
             auto_resume_on_startup: self.auto_resume_on_startup,
             keep_cookies_for_resume: self.keep_cookies_for_resume,
             allow_power_actions: self.allow_power_actions,
+            auto_unpack: self.auto_unpack,
+            delete_archive_after_unpack: self.delete_archive_after_unpack,
             category_dirs,
         };
         let ui = UiSettings {

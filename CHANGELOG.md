@@ -2,6 +2,20 @@
 
 All notable changes to Photon are documented in this file.
 
+## [0.2.0] - 2026-12-02
+
+### Added
+- **BitTorrent (`.torrent` & `magnet:`) support** powered by `librqbit`, unified inside the main Downloads view with pause, resume, cancel, peer telemetry, and automatic `.torrent` / `magnet:` browser extension interception.
+- **1-click Torrent Video Streaming**: loopback HTTP Range stream server (`127.0.0.1`) with sequential piece prioritization launching `mpv`, `vlc`, or the system player directly from Photon.
+- **Auto-Unpack Pipeline**: optional post-download extraction for `.zip`, `.tar.*`, `.7z`, and `.rar` archives into clean subfolders, with opt-in archive cleanup (off by default).
+- **Disk-Space Pre-Flight Guard**: checks available free space on the destination mount in the Add Download dialog and warns when probed download size exceeds free space.
+- **Import file picker**: native file picker for `.torrent` files and URL lists (`Import file`) alongside drag-and-drop.
+
+### Changed
+- **UI Redesign (Anodized Stone Light + Moody Warm Dark, System default)**: full-width Swiss ledger layout, click-only slide-over filter sidebar (`[`), collapsible bottom studio console with live 60s speed curve stacked above a 16-section byte-lane status bar, and `System` theme default.
+- Switched `reqwest` to `native-tls` (system OpenSSL) with full error-chain diagnostics to avoid TLS resets on strict hosts.
+- Fixed Arch `PKGBUILD` and source build instructions to pass `--features tauri/custom-protocol`.
+
 ## [0.1.0] - 2026-12-01
 
 Initial tagged release of Photon for Linux.

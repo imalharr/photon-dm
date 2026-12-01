@@ -1,0 +1,1013 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Photon — 3 Out-of-the-Box UI Directions</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&family=Instrument+Serif:ital@0;1&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #1a1b1e;
+      color: #e8e9ec;
+      font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .switcher {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 12px 24px;
+      background: #111214;
+      border-bottom: 1px solid #26282e;
+    }
+    .switcher-title {
+      font-size: 13px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: #f3f4f6;
+    }
+    .switcher-tabs { display: flex; gap: 6px; }
+    .switcher-tab {
+      padding: 6px 12px;
+      border: 1px solid #2d3038;
+      border-radius: 4px;
+      background: #181a1f;
+      color: #a1a6b3;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .switcher-tab:hover { color: #f3f4f6; border-color: #424754; }
+    .switcher-tab.active {
+      background: #f3f4f6;
+      color: #111214;
+      border-color: #f3f4f6;
+      font-weight: 600;
+    }
+
+    .stage {
+      padding: 28px 24px 56px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 18px;
+    }
+    .stage-meta {
+      width: 1280px;
+      max-width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 16px;
+    }
+    .stage-meta h1 { margin: 0; font-size: 16px; font-weight: 600; color: #f3f4f6; }
+    .stage-meta p { margin: 0; font-size: 12.5px; color: #9ba1ae; }
+
+    .window-frame {
+      width: 1280px;
+      max-width: 100%;
+      height: 780px;
+      border-radius: 8px;
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      display: none;
+    }
+    .window-frame.active { display: flex; }
+
+    .mono {
+      font-family: "IBM Plex Mono", ui-monospace, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* =========================================================================
+       DIRECTION A: BRAUN / LAB INSTRUMENT (Warm Anodized Aluminum + Vermilion)
+       ========================================================================= */
+    .dir-a {
+      --a-chassis: #eceae3;
+      --a-well: #f8f7f3;
+      --a-panel: #e3e0d7;
+      --a-border: #d0ccc0;
+      --a-border-strong: #b7b2a4;
+      --a-ink: #18191b;
+      --a-ink-2: #52555a;
+      --a-ink-3: #6e7177;
+      --a-accent: #d94324;
+      --a-ok: #1b7347;
+      --a-bt: #2155cd;
+      flex-direction: column;
+      background: var(--a-chassis);
+      color: var(--a-ink);
+      font-family: "Plus Jakarta Sans", -apple-system, sans-serif;
+      border: 1px solid #c9c5b8;
+    }
+    .dir-a ::selection { background: #d94324; color: #fff; }
+
+    .a-topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 54px;
+      padding: 0 20px;
+      background: var(--a-chassis);
+      border-bottom: 1px solid var(--a-border);
+      flex-shrink: 0;
+    }
+    .a-brand { display: flex; align-items: center; gap: 10px; }
+    .a-brand-name { font-size: 15px; font-weight: 700; letter-spacing: -0.03em; color: var(--a-ink); }
+    .a-brand-ver { font-family: "IBM Plex Mono", monospace; font-size: 11px; color: var(--a-ink-3); }
+    .a-actions { display: flex; align-items: center; gap: 8px; }
+    .a-btn {
+      height: 32px;
+      padding: 0 13px;
+      border-radius: 3px;
+      border: 1px solid var(--a-border-strong);
+      background: var(--a-well);
+      color: var(--a-ink);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .a-btn:hover { background: #ffffff; border-color: #8f8a7c; }
+    .a-btn-primary { background: var(--a-accent); border-color: #b8361b; color: #ffffff; }
+    .a-btn-primary:hover { background: #c53a1d; border-color: #a12e15; }
+
+    .a-rocker {
+      display: inline-flex;
+      border: 1px solid var(--a-border-strong);
+      border-radius: 3px;
+      overflow: hidden;
+      background: var(--a-panel);
+    }
+    .a-rocker button {
+      height: 30px;
+      padding: 0 10px;
+      border: 0;
+      border-right: 1px solid var(--a-border);
+      background: transparent;
+      color: var(--a-ink-2);
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .a-rocker button:last-child { border-right: 0; }
+    .a-rocker button.on { background: var(--a-ink); color: #f8f7f3; }
+
+    .a-deck {
+      display: grid;
+      grid-template-columns: 240px 210px 1fr 220px;
+      height: 82px;
+      background: var(--a-well);
+      border-bottom: 1px solid var(--a-border);
+      flex-shrink: 0;
+    }
+    .a-metric {
+      padding: 14px 20px;
+      border-right: 1px solid var(--a-border);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+    .a-metric:last-child { border-right: 0; }
+    .a-metric-label { font-size: 11px; font-weight: 600; color: var(--a-ink-3); letter-spacing: 0.02em; }
+    .a-metric-val {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 21px;
+      font-weight: 600;
+      letter-spacing: -0.03em;
+      color: var(--a-ink);
+    }
+    .a-metric-val span { font-size: 11.5px; font-weight: 500; color: var(--a-ink-2); margin-left: 4px; }
+    .a-scope-cell {
+      padding: 12px 20px;
+      border-right: 1px solid var(--a-border);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .a-filterbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      height: 44px;
+      padding: 0 20px;
+      background: var(--a-chassis);
+      border-bottom: 1px solid var(--a-border);
+      flex-shrink: 0;
+    }
+    .a-tabs { display: flex; gap: 4px; }
+    .a-tab {
+      height: 28px;
+      padding: 0 10px;
+      border: 1px solid transparent;
+      border-radius: 3px;
+      background: transparent;
+      color: var(--a-ink-2);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .a-tab.active {
+      background: var(--a-well);
+      border-color: var(--a-border-strong);
+      color: var(--a-ink);
+      font-weight: 600;
+    }
+    .a-tab em { font-style: normal; font-family: "IBM Plex Mono", monospace; font-size: 11px; color: var(--a-ink-3); margin-left: 5px; }
+    .a-search {
+      height: 28px;
+      width: 240px;
+      padding: 0 10px;
+      border: 1px solid var(--a-border-strong);
+      border-radius: 3px;
+      background: var(--a-well);
+      color: var(--a-ink);
+      font-family: inherit;
+      font-size: 12.5px;
+    }
+
+    .a-body { flex: 1; display: flex; min-height: 0; }
+    .a-list { flex: 1; overflow-y: auto; background: var(--a-well); }
+    .a-row {
+      padding: 14px 20px;
+      border-bottom: 1px solid var(--a-border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      cursor: pointer;
+    }
+    .a-row:hover { background: #ffffff; }
+    .a-row.selected { background: #f1efe7; box-shadow: inset 0 0 0 1px var(--a-border-strong); }
+    .a-row-head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; }
+    .a-row-name { font-size: 14px; font-weight: 600; color: var(--a-ink); letter-spacing: -0.015em; }
+    .a-row-speed { font-family: "IBM Plex Mono", monospace; font-size: 12.5px; font-weight: 600; color: var(--a-ink); }
+    .a-row-sub {
+      display: flex;
+      justify-content: space-between;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11.5px;
+      color: var(--a-ink-2);
+    }
+    .a-ledbar { display: grid; grid-template-columns: repeat(16, 1fr); gap: 3px; height: 8px; }
+    .a-led { background: #dfdcd3; border-radius: 1px; overflow: hidden; }
+    .a-led > i { display: block; height: 100%; background: var(--a-accent); }
+    .a-led > i.ok { background: var(--a-ok); }
+    .a-led > i.bt { background: var(--a-bt); }
+
+    .a-inspector {
+      width: 340px;
+      background: var(--a-chassis);
+      border-left: 1px solid var(--a-border);
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .a-ins-kv {
+      display: grid;
+      grid-template-columns: 82px 1fr;
+      row-gap: 10px;
+      column-gap: 10px;
+      font-size: 12px;
+      margin: 16px 0 0;
+      padding-top: 14px;
+      border-top: 1px solid var(--a-border);
+    }
+    .a-ins-kv dt { color: var(--a-ink-3); font-weight: 500; }
+    .a-ins-kv dd { margin: 0; color: var(--a-ink); overflow-wrap: anywhere; }
+
+    /* =========================================================================
+       DIRECTION B: OPTICAL BENCH (Deep Graphite + Omnibar + 2D Piece Matrix)
+       ========================================================================= */
+    .dir-b {
+      --b-bg: #0b0c0e;
+      --b-rail: #0f1114;
+      --b-surface: #131519;
+      --b-hover: #191c22;
+      --b-border: #1e2128;
+      --b-border-hi: #2d323d;
+      --b-ink: #f0f2f5;
+      --b-ink-2: #949ca9;
+      --b-ink-3: #6c7382;
+      --b-gold: #f0b429;
+      --b-cyan: #38bdf8;
+      --b-ok: #34d399;
+      flex-direction: row;
+      background: var(--b-bg);
+      color: var(--b-ink);
+      font-family: "IBM Plex Sans", -apple-system, sans-serif;
+      border: 1px solid #242830;
+    }
+    .dir-b ::selection { background: #f0b429; color: #0b0c0e; }
+
+    .b-rail {
+      width: 60px;
+      background: var(--b-rail);
+      border-right: 1px solid var(--b-border);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px 0;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .b-logo { width: 32px; height: 32px; display: grid; place-items: center; margin-bottom: 14px; color: var(--b-gold); }
+    .b-rail-btn {
+      width: 42px;
+      height: 36px;
+      border: 1px solid transparent;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--b-ink-2);
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 1px;
+    }
+    .b-rail-btn:hover { background: var(--b-hover); color: var(--b-ink); }
+    .b-rail-btn.active { background: var(--b-surface); border-color: var(--b-border-hi); color: var(--b-ink); }
+    .b-rail-btn small { font-size: 9px; color: var(--b-ink-3); font-weight: 500; }
+
+    .b-main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    .b-omnibar {
+      height: 54px;
+      padding: 0 18px;
+      border-bottom: 1px solid var(--b-border);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      background: var(--b-rail);
+    }
+    .b-omni-input {
+      flex: 1;
+      height: 34px;
+      padding: 0 12px;
+      background: var(--b-bg);
+      border: 1px solid var(--b-border-hi);
+      border-radius: 4px;
+      color: var(--b-ink);
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 12px;
+    }
+    .b-omni-input::placeholder { color: var(--b-ink-3); }
+    .b-btn {
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 4px;
+      border: 1px solid var(--b-border-hi);
+      background: var(--b-surface);
+      color: var(--b-ink);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .b-btn:hover { background: var(--b-hover); }
+    .b-btn-gold { background: var(--b-gold); border-color: var(--b-gold); color: #0b0c0e; font-weight: 600; }
+
+    .b-split { flex: 1; display: flex; min-height: 0; }
+    .b-list { flex: 1; overflow-y: auto; }
+    .b-row {
+      padding: 15px 20px;
+      border-bottom: 1px solid var(--b-border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      cursor: pointer;
+    }
+    .b-row:hover { background: var(--b-surface); }
+    .b-row.selected { background: #15181e; }
+    .b-row-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .b-row-title { font-size: 13.5px; font-weight: 500; color: var(--b-ink); }
+    .b-tag {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11px;
+      color: var(--b-ink-2);
+    }
+    .b-tag.bt { color: var(--b-cyan); }
+    .b-tag.http { color: var(--b-gold); }
+    .b-beam { height: 3px; background: #1b1e25; display: flex; gap: 2px; }
+    .b-beam > span { flex: 1; background: #1e222b; }
+    .b-beam > span.gold { background: var(--b-gold); }
+    .b-beam > span.cyan { background: var(--b-cyan); }
+    .b-beam > span.ok { background: var(--b-ok); }
+
+    .b-inspector {
+      width: 360px;
+      background: var(--b-rail);
+      border-left: 1px solid var(--b-border);
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+    .b-matrix { display: grid; grid-template-columns: repeat(16, 1fr); gap: 3px; margin-top: 8px; }
+    .b-cell { aspect-ratio: 1; border-radius: 1.5px; background: #1a1d24; }
+    .b-cell.done { background: var(--b-cyan); }
+    .b-cell.active { background: var(--b-gold); }
+
+    .b-statusbar {
+      height: 30px;
+      padding: 0 18px;
+      border-top: 1px solid var(--b-border);
+      background: var(--b-rail);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 11px;
+      color: var(--b-ink-3);
+    }
+
+    /* =========================================================================
+       DIRECTION C: ARCHIVAL LEDGER / SWISS EDITORIAL (Warm Paper + Cobalt Ink)
+       ========================================================================= */
+    .dir-c {
+      --c-paper: #f6f3ec;
+      --c-linen: #ece7dc;
+      --c-rule: #d5cebe;
+      --c-ink: #15171a;
+      --c-ink-2: #4e525b;
+      --c-ink-3: #6c7079;
+      --c-accent: #1d4ed8;
+      --c-ok: #15803d;
+      --c-err: #b91c1c;
+      flex-direction: column;
+      background: var(--c-paper);
+      color: var(--c-ink);
+      font-family: "IBM Plex Sans", -apple-system, sans-serif;
+      border: 1px solid #d4cdbe;
+    }
+    .dir-c ::selection { background: #1d4ed8; color: #fff; }
+
+    .c-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      padding: 18px 28px 14px;
+      border-bottom: 1px solid var(--c-ink);
+      flex-shrink: 0;
+    }
+    .c-wordmark {
+      font-family: "Instrument Serif", Georgia, serif;
+      font-size: 28px;
+      line-height: 1;
+      letter-spacing: -0.01em;
+      color: var(--c-ink);
+    }
+    .c-nav { display: flex; gap: 20px; font-size: 13px; }
+    .c-nav button {
+      border: 0;
+      background: transparent;
+      color: var(--c-ink-2);
+      font-family: inherit;
+      font-size: 13px;
+      padding: 0 0 3px;
+      cursor: pointer;
+      border-bottom: 1.5px solid transparent;
+    }
+    .c-nav button.active { color: var(--c-ink); font-weight: 600; border-bottom-color: var(--c-ink); }
+    .c-cta {
+      padding: 6px 14px;
+      border: 1px solid var(--c-ink);
+      background: var(--c-ink);
+      color: var(--c-paper);
+      font-family: inherit;
+      font-size: 12.5px;
+      font-weight: 500;
+      border-radius: 2px;
+      cursor: pointer;
+    }
+    .c-cta-ghost {
+      padding: 6px 12px;
+      border: 1px solid var(--c-rule);
+      background: transparent;
+      color: var(--c-ink);
+      font-family: inherit;
+      font-size: 12.5px;
+      border-radius: 2px;
+      cursor: pointer;
+    }
+
+    .c-ledger-head {
+      display: grid;
+      grid-template-columns: 1fr 110px 130px 120px 90px;
+      padding: 10px 28px;
+      border-bottom: 1px solid var(--c-rule);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--c-ink-3);
+      letter-spacing: 0.03em;
+    }
+    .c-ledger { flex: 1; overflow-y: auto; }
+    .c-row { padding: 14px 28px 12px; border-bottom: 1px solid var(--c-rule); cursor: pointer; }
+    .c-row:hover { background: #f0ece2; }
+    .c-row.selected { background: var(--c-linen); }
+    .c-row-grid {
+      display: grid;
+      grid-template-columns: 1fr 110px 130px 120px 90px;
+      align-items: baseline;
+      gap: 8px;
+    }
+    .c-row-name { font-size: 14px; font-weight: 500; color: var(--c-ink); }
+    .c-row-origin { font-family: "IBM Plex Mono", monospace; font-size: 11px; color: var(--c-ink-3); margin-top: 2px; }
+    .c-hairline { height: 2px; background: var(--c-rule); margin-top: 10px; position: relative; }
+    .c-hairline > i { display: block; height: 100%; background: var(--c-accent); }
+    .c-hairline > i.ok { background: var(--c-ok); }
+
+    .c-tray {
+      height: 186px;
+      background: var(--c-linen);
+      border-top: 1px solid var(--c-ink);
+      padding: 16px 28px;
+      display: grid;
+      grid-template-columns: 1.2fr 1fr 220px;
+      gap: 28px;
+      flex-shrink: 0;
+    }
+    .c-tray h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
+    .c-tray-kv { display: grid; grid-template-columns: 76px 1fr; row-gap: 6px; font-size: 12px; margin: 0; }
+    .c-tray-kv dt { color: var(--c-ink-3); }
+    .c-tray-kv dd { margin: 0; color: var(--c-ink); }
+  </style>
+</head>
+<body>
+  <nav class="switcher">
+    <div class="switcher-title">Photon UI — 3 Distinct Non-Generic Directions</div>
+    <div class="switcher-tabs">
+      <button class="switcher-tab active" data-target="a">A · Braun Lab Instrument</button>
+      <button class="switcher-tab" data-target="b">B · Optical Bench</button>
+      <button class="switcher-tab" data-target="c">C · Archival Swiss Ledger</button>
+    </div>
+  </nav>
+
+  <main class="stage">
+    <div class="stage-meta">
+      <h1 id="meta-title">A · Braun Lab Instrument — Warm Anodized Aluminum &amp; Signal Vermilion</h1>
+      <p id="meta-desc">Zero left sidebar. Top telemetry oscilloscope, tactile speed rocker, 16-lane chunk LED strips.</p>
+    </div>
+
+    <!-- ==================== DIRECTION A ==================== -->
+    <section class="window-frame dir-a active" id="frame-a" aria-label="Direction A: Braun Lab Instrument">
+      <header class="a-topbar">
+        <div class="a-brand">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#18191b" stroke-width="2.2">
+            <path d="M2 12h7l5-6h8M9 12h13M9 12l5 6h8" />
+          </svg>
+          <span class="a-brand-name">Photon</span>
+          <span class="a-brand-ver">v0.2</span>
+        </div>
+        <div class="a-actions">
+          <div class="a-rocker" role="group" aria-label="Speed cap">
+            <button class="on">∞</button>
+            <button>5M</button>
+            <button>10M</button>
+            <button>25M</button>
+          </div>
+          <button class="a-btn">Open .torrent</button>
+          <button class="a-btn a-btn-primary">Add link</button>
+        </div>
+      </header>
+
+      <div class="a-deck">
+        <div class="a-metric">
+          <span class="a-metric-label">AGGREGATE DOWN</span>
+          <div class="a-metric-val">36.2<span>MiB/s</span></div>
+        </div>
+        <div class="a-metric">
+          <span class="a-metric-label">ACTIVE LANES</span>
+          <div class="a-metric-val">20<span>HTTP</span> · 18<span>P2P</span></div>
+        </div>
+        <div class="a-scope-cell">
+          <span class="a-metric-label">THROUGHPUT · 60 S</span>
+          <svg width="100%" height="40" viewBox="0 0 420 40" preserveAspectRatio="none">
+            <polyline fill="none" stroke="#d94324" stroke-width="1.8" points="0,34 28,30 56,28 84,22 112,24 140,18 168,14 196,17 224,11 252,13 280,9 308,12 336,8 364,10 392,7 420,9" />
+          </svg>
+        </div>
+        <div class="a-metric">
+          <span class="a-metric-label">QUEUE SCHEDULE</span>
+          <div class="a-metric-val" style="font-size:15px;">Default · 3 slots</div>
+        </div>
+      </div>
+
+      <div class="a-filterbar">
+        <div class="a-tabs">
+          <button class="a-tab active">All<em>4</em></button>
+          <button class="a-tab">Active<em>2</em></button>
+          <button class="a-tab">Torrents<em>1</em></button>
+          <button class="a-tab">Queued<em>1</em></button>
+          <button class="a-tab">Completed<em>1</em></button>
+          <button class="a-tab">Queues</button>
+          <button class="a-tab">Settings</button>
+        </div>
+        <input class="a-search" type="text" placeholder="Filter transfers..." />
+      </div>
+
+      <div class="a-body">
+        <div class="a-list">
+          <div class="a-row selected">
+            <div class="a-row-head">
+              <span class="a-row-name">ubuntu-26.04-desktop-amd64.iso</span>
+              <span class="a-row-speed">21.4 MiB/s</span>
+            </div>
+            <div class="a-row-sub">
+              <span>2.41 / 5.97 GiB · 40% · 2m 51s left</span>
+              <span>HTTP · 12 connections</span>
+            </div>
+            <div class="a-ledbar">
+              <div class="a-led"><i style="width:100%"></i></div>
+              <div class="a-led"><i style="width:100%"></i></div>
+              <div class="a-led"><i style="width:85%"></i></div>
+              <div class="a-led"><i style="width:100%"></i></div>
+              <div class="a-led"><i style="width:65%"></i></div>
+              <div class="a-led"><i style="width:100%"></i></div>
+              <div class="a-led"><i style="width:45%"></i></div>
+              <div class="a-led"><i style="width:30%"></i></div>
+              <div class="a-led"><i style="width:70%"></i></div>
+              <div class="a-led"><i style="width:20%"></i></div>
+              <div class="a-led"><i style="width:15%"></i></div>
+              <div class="a-led"><i style="width:40%"></i></div>
+              <div class="a-led"><i style="width:0%"></i></div>
+              <div class="a-led"><i style="width:10%"></i></div>
+              <div class="a-led"><i style="width:0%"></i></div>
+              <div class="a-led"><i style="width:0%"></i></div>
+            </div>
+          </div>
+
+          <div class="a-row">
+            <div class="a-row-head">
+              <span class="a-row-name">NFS_Hot_Pursuit_Remastered_Repack</span>
+              <span class="a-row-speed" style="color:var(--a-bt)">14.8 MiB/s</span>
+            </div>
+            <div class="a-row-sub">
+              <span>8.12 / 14.9 GiB · 54% · 7m 40s left</span>
+              <span>BitTorrent · 18 peers</span>
+            </div>
+            <div class="a-ledbar">
+              <div class="a-led"><i class="bt" style="width:100%"></i></div>
+              <div class="a-led"><i class="bt" style="width:100%"></i></div>
+              <div class="a-led"><i class="bt" style="width:100%"></i></div>
+              <div class="a-led"><i class="bt" style="width:100%"></i></div>
+              <div class="a-led"><i class="bt" style="width:100%"></i></div>
+              <div class="a-led"><i class="bt" style="width:100%"></i></div>
+              <div class="a-led"><i class="bt" style="width:100%"></i></div>
+              <div class="a-led"><i class="bt" style="width:100%"></i></div>
+              <div class="a-led"><i class="bt" style="width:65%"></i></div>
+              <div class="a-led"><i class="bt" style="width:0%"></i></div>
+              <div class="a-led"><i class="bt" style="width:0%"></i></div>
+              <div class="a-led"><i class="bt" style="width:0%"></i></div>
+              <div class="a-led"><i class="bt" style="width:0%"></i></div>
+              <div class="a-led"><i class="bt" style="width:0%"></i></div>
+              <div class="a-led"><i class="bt" style="width:0%"></i></div>
+              <div class="a-led"><i class="bt" style="width:0%"></i></div>
+            </div>
+          </div>
+
+          <div class="a-row">
+            <div class="a-row-head">
+              <span class="a-row-name">archlinux-2026.12.01-x86_64.iso</span>
+              <span class="a-row-speed" style="color:var(--a-ok)">Verified</span>
+            </div>
+            <div class="a-row-sub">
+              <span>1.38 GiB · SHA-256 matched · 14:02</span>
+              <span>~/Downloads/Disk Images</span>
+            </div>
+            <div class="a-ledbar">
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+              <div class="a-led"><i class="ok" style="width:100%"></i></div>
+            </div>
+          </div>
+
+          <div class="a-row">
+            <div class="a-row-head">
+              <span class="a-row-name">blender-4.4.0-linux-x64.tar.xz</span>
+              <span class="a-row-speed" style="color:var(--a-ink-3)">Queued</span>
+            </div>
+            <div class="a-row-sub">
+              <span>1.07 GiB · Night queue · waits for 01:00</span>
+              <span>~/Downloads/Archives</span>
+            </div>
+            <div class="a-ledbar">
+              <div class="a-led"></div><div class="a-led"></div><div class="a-led"></div><div class="a-led"></div>
+              <div class="a-led"></div><div class="a-led"></div><div class="a-led"></div><div class="a-led"></div>
+              <div class="a-led"></div><div class="a-led"></div><div class="a-led"></div><div class="a-led"></div>
+              <div class="a-led"></div><div class="a-led"></div><div class="a-led"></div><div class="a-led"></div>
+            </div>
+          </div>
+        </div>
+
+        <aside class="a-inspector">
+          <div>
+            <div style="font-size:14px; font-weight:700; letter-spacing:-0.02em;">ubuntu-26.04-desktop-amd64.iso</div>
+            <div class="mono" style="font-size:12px; color:var(--a-accent); margin-top:4px;">Downloading · 40.3% · 12 connections</div>
+            <dl class="a-ins-kv">
+              <dt>Source</dt><dd class="mono">https://releases.ubuntu.com/26.04/ubuntu-26.04-desktop-amd64.iso</dd>
+              <dt>Save to</dt><dd class="mono">~/Downloads/Disk Images</dd>
+              <dt>Resume</dt><dd>Supported · ETag verified</dd>
+              <dt>Queue</dt><dd>Default</dd>
+              <dt>Peak</dt><dd class="mono">24.8 MiB/s</dd>
+            </dl>
+          </div>
+          <div style="display:flex; gap:8px;">
+            <button class="a-btn" style="flex:1">Pause</button>
+            <button class="a-btn" style="flex:1">Open folder</button>
+            <button class="a-btn">Copy</button>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- ==================== DIRECTION B ==================== -->
+    <section class="window-frame dir-b" id="frame-b" aria-label="Direction B: Optical Bench">
+      <aside class="b-rail">
+        <div class="b-logo" title="Photon">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M2 12h7l5-6h8M9 12h13M9 12l5 6h8" />
+          </svg>
+        </div>
+        <button class="b-rail-btn active"><span>ALL</span><small>4</small></button>
+        <button class="b-rail-btn"><span>ACT</span><small>2</small></button>
+        <button class="b-rail-btn"><span>P2P</span><small>1</small></button>
+        <button class="b-rail-btn"><span>QUE</span><small>1</small></button>
+        <button class="b-rail-btn"><span>FIN</span><small>1</small></button>
+        <div style="margin-top:auto; display:flex; flex-direction:column; gap:6px;">
+          <button class="b-rail-btn" title="Queue Manager"><span>Queue</span></button>
+          <button class="b-rail-btn" title="Settings"><span>Prefs</span></button>
+        </div>
+      </aside>
+
+      <div class="b-main">
+        <header class="b-omnibar">
+          <input class="b-omni-input" type="text" placeholder="Paste HTTP URL, magnet:? link, or drop .torrent anywhere — press Enter to start" />
+          <button class="b-btn">Choose .torrent</button>
+          <button class="b-btn b-btn-gold">Start</button>
+        </header>
+
+        <div class="b-split">
+          <div class="b-list">
+            <div class="b-row selected">
+              <div class="b-row-top">
+                <span class="b-row-title">NFS_Hot_Pursuit_Remastered_Repack</span>
+                <span class="b-tag bt">TORRENT · 18 PEERS</span>
+              </div>
+              <div class="mono" style="font-size:11.5px; color:var(--b-ink-2); display:flex; justify-content:space-between;">
+                <span>8.12 / 14.90 GiB · 54% · 7m 40s</span>
+                <span style="color:var(--b-cyan)">14.8 MiB/s</span>
+              </div>
+              <div class="b-beam">
+                <span class="cyan"></span><span class="cyan"></span><span class="cyan"></span><span class="cyan"></span>
+                <span class="cyan"></span><span class="cyan"></span><span class="gold"></span><span></span>
+                <span></span><span></span><span></span><span></span>
+              </div>
+            </div>
+
+            <div class="b-row">
+              <div class="b-row-top">
+                <span class="b-row-title">ubuntu-26.04-desktop-amd64.iso</span>
+                <span class="b-tag http">HTTP · 12 LANES</span>
+              </div>
+              <div class="mono" style="font-size:11.5px; color:var(--b-ink-2); display:flex; justify-content:space-between;">
+                <span>2.41 / 5.97 GiB · 40% · 2m 51s</span>
+                <span style="color:var(--b-gold)">21.4 MiB/s</span>
+              </div>
+              <div class="b-beam">
+                <span class="gold"></span><span class="gold"></span><span class="gold"></span><span class="gold"></span>
+                <span class="gold"></span><span></span><span></span><span></span>
+                <span></span><span></span><span></span><span></span>
+              </div>
+            </div>
+
+            <div class="b-row">
+              <div class="b-row-top">
+                <span class="b-row-title">archlinux-2026.12.01-x86_64.iso</span>
+                <span class="b-tag" style="color:var(--b-ok);">SHA-256 verified</span>
+              </div>
+              <div class="mono" style="font-size:11.5px; color:var(--b-ink-2); display:flex; justify-content:space-between;">
+                <span>1.38 GiB · ~/Downloads/Disk Images</span>
+                <span>14:02</span>
+              </div>
+              <div class="b-beam">
+                <span class="ok"></span><span class="ok"></span><span class="ok"></span><span class="ok"></span>
+                <span class="ok"></span><span class="ok"></span><span class="ok"></span><span class="ok"></span>
+                <span class="ok"></span><span class="ok"></span><span class="ok"></span><span class="ok"></span>
+              </div>
+            </div>
+          </div>
+
+          <aside class="b-inspector">
+            <div>
+              <div style="font-size:14px; font-weight:600; color:var(--b-ink);">NFS_Hot_Pursuit_Remastered_Repack</div>
+              <div class="mono" style="font-size:11.5px; color:var(--b-cyan); margin-top:4px;">BitTorrent · 54.5% · 18 live peers</div>
+
+              <div class="mono" style="font-size:10.5px; color:var(--b-ink-3); margin-top:18px; letter-spacing:0.06em;">PIECE MAP · 64 BLOCKS</div>
+              <div class="b-matrix" id="b-matrix"></div>
+
+              <div class="mono" style="font-size:10.5px; color:var(--b-ink-3); margin-top:18px; letter-spacing:0.06em;">TRANSFER</div>
+              <div class="mono" style="font-size:12px; color:var(--b-ink-2); margin-top:8px; line-height:1.8;">
+                <div>Down &nbsp;&nbsp;&nbsp;<strong style="color:var(--b-ink)">14.8 MiB/s</strong> (peak 19.2 MiB/s)</div>
+                <div>Folder &nbsp;<span style="color:var(--b-ink)">~/Downloads/Programs</span></div>
+                <div>Queue &nbsp;&nbsp;<span style="color:var(--b-ink)">Default</span></div>
+              </div>
+            </div>
+            <div style="display:flex; gap:8px;">
+              <button class="b-btn" style="flex:1">Pause</button>
+              <button class="b-btn" style="flex:1">Open folder</button>
+              <button class="b-btn">Remove</button>
+            </div>
+          </aside>
+        </div>
+
+        <footer class="b-statusbar">
+          <span>IPC /run/user/1000/photon.sock · Extension connected</span>
+          <span>Down 36.2 MiB/s · Cap Unlimited</span>
+        </footer>
+      </div>
+    </section>
+
+    <!-- ==================== DIRECTION C ==================== -->
+    <section class="window-frame dir-c" id="frame-c" aria-label="Direction C: Archival Swiss Ledger">
+      <header class="c-header">
+        <div style="display:flex; align-items:baseline; gap:28px;">
+          <span class="c-wordmark">Photon</span>
+          <div class="c-nav">
+            <button class="active">Transfers (4)</button>
+            <button>Torrents (1)</button>
+            <button>Queues</button>
+            <button>Settings</button>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button class="c-cta-ghost">Choose .torrent</button>
+          <button class="c-cta">Add download</button>
+        </div>
+      </header>
+
+      <div class="c-ledger-head">
+        <span>FILE &amp; ORIGIN</span>
+        <span>SIZE</span>
+        <span>RATE</span>
+        <span>STATUS</span>
+        <span style="text-align:right">PROGRESS</span>
+      </div>
+
+      <div class="c-ledger">
+        <div class="c-row selected">
+          <div class="c-row-grid">
+            <div>
+              <div class="c-row-name">ubuntu-26.04-desktop-amd64.iso</div>
+              <div class="c-row-origin">releases.ubuntu.com · 12 connections · Default queue</div>
+            </div>
+            <span class="mono" style="font-size:12.5px">5.97 GiB</span>
+            <span class="mono" style="font-size:12.5px; color:var(--c-accent); font-weight:600">21.4 MiB/s</span>
+            <span style="font-size:12.5px">2m 51s left</span>
+            <span class="mono" style="font-size:12.5px; text-align:right">40%</span>
+          </div>
+          <div class="c-hairline"><i style="width:40%"></i></div>
+        </div>
+
+        <div class="c-row">
+          <div class="c-row-grid">
+            <div>
+              <div class="c-row-name">NFS_Hot_Pursuit_Remastered_Repack</div>
+              <div class="c-row-origin">BitTorrent · 18 peers · Default queue</div>
+            </div>
+            <span class="mono" style="font-size:12.5px">14.9 GiB</span>
+            <span class="mono" style="font-size:12.5px; color:var(--c-accent); font-weight:600">14.8 MiB/s</span>
+            <span style="font-size:12.5px">7m 40s left</span>
+            <span class="mono" style="font-size:12.5px; text-align:right">54%</span>
+          </div>
+          <div class="c-hairline"><i style="width:54%"></i></div>
+        </div>
+
+        <div class="c-row">
+          <div class="c-row-grid">
+            <div>
+              <div class="c-row-name">archlinux-2026.12.01-x86_64.iso</div>
+              <div class="c-row-origin">mirror.rackspace.com · SHA-256 verified</div>
+            </div>
+            <span class="mono" style="font-size:12.5px">1.38 GiB</span>
+            <span class="mono" style="font-size:12.5px; color:var(--c-ink-3)">—</span>
+            <span style="font-size:12.5px; color:var(--c-ok); font-weight:500">Verified</span>
+            <span class="mono" style="font-size:12.5px; text-align:right">100%</span>
+          </div>
+          <div class="c-hairline"><i class="ok" style="width:100%"></i></div>
+        </div>
+
+        <div class="c-row">
+          <div class="c-row-grid">
+            <div>
+              <div class="c-row-name">blender-4.4.0-linux-x64.tar.xz</div>
+              <div class="c-row-origin">download.blender.org · Night queue (01:00–07:00)</div>
+            </div>
+            <span class="mono" style="font-size:12.5px">1.07 GiB</span>
+            <span class="mono" style="font-size:12.5px; color:var(--c-ink-3)">—</span>
+            <span style="font-size:12.5px; color:var(--c-ink-2)">Queued</span>
+            <span class="mono" style="font-size:12.5px; text-align:right">0%</span>
+          </div>
+          <div class="c-hairline"><i style="width:0%"></i></div>
+        </div>
+      </div>
+
+      <footer class="c-tray">
+        <div>
+          <h3>ubuntu-26.04-desktop-amd64.iso</h3>
+          <dl class="c-tray-kv">
+            <dt>Save path</dt><dd class="mono">~/Downloads/Disk Images/ubuntu-26.04-desktop-amd64.iso</dd>
+            <dt>Resume</dt><dd>ETag verified · 12 active ranges</dd>
+            <dt>Checksum</dt><dd>None set</dd>
+          </dl>
+        </div>
+        <div>
+          <div class="mono" style="font-size:11px; color:var(--c-ink-3); margin-bottom:8px;">SPEED · LAST 60 SECONDS (24.8 MiB/s PEAK)</div>
+          <svg width="100%" height="88" viewBox="0 0 360 88" preserveAspectRatio="none">
+            <line x1="0" y1="87" x2="360" y2="87" stroke="#d5cebe" stroke-width="1" />
+            <polyline fill="none" stroke="#1d4ed8" stroke-width="1.8" points="0,78 30,68 60,64 90,50 120,54 150,40 180,32 210,38 240,24 270,28 300,20 330,24 360,18" />
+          </svg>
+        </div>
+        <div style="display:flex; flex-direction:column; justify-content:space-between;">
+          <div style="display:flex; flex-direction:column; gap:6px;">
+            <button class="c-cta" style="width:100%">Pause transfer</button>
+            <button class="c-cta-ghost" style="width:100%">Open destination folder</button>
+            <button class="c-cta-ghost" style="width:100%">Copy source URL</button>
+          </div>
+          <div class="mono" style="font-size:11px; color:var(--c-ink-3); text-align:right;">Cap: Unlimited · 36.2 MiB/s total</div>
+        </div>
+      </footer>
+    </section>
+  </main>
+
+  <script>
+    const matrix = document.getElementById("b-matrix");
+    for (let i = 0; i < 64; i++) {
+      const cell = document.createElement("div");
+      cell.className = "b-cell" + (i < 33 ? " done" : i < 38 ? " active" : "");
+      matrix.appendChild(cell);
+    }
+
+    const META = {
+      a: {
+        title: "A · Braun Lab Instrument — Warm Anodized Aluminum & Signal Vermilion",
+        desc: "Zero left sidebar. Top telemetry oscilloscope, tactile speed rocker, 16-lane chunk LED strips."
+      },
+      b: {
+        title: "B · Optical Bench — Deep Graphite, Omnibar & 2D Piece Matrix",
+        desc: "No Add modal needed for quick links. Narrow 60px rail, spectral HTTP/BitTorrent coding, 2D piece map."
+      },
+      c: {
+        title: "C · Archival Swiss Ledger — Warm Paper, Editorial Serif & Bottom Console Tray",
+        desc: "Zero cards, pure typographic hairlines, Instrument Serif wordmark, bottom-docked studio inspector."
+      }
+    };
+
+    const tabs = document.querySelectorAll(".switcher-tab");
+    const frames = { a: document.getElementById("frame-a"), b: document.getElementById("frame-b"), c: document.getElementById("frame-c") };
+
+    function selectDir(key) {
+      tabs.forEach(t => t.classList.toggle("active", t.dataset.target === key));
+      Object.entries(frames).forEach(([k, el]) => el.classList.toggle("active", k === key));
+      document.getElementById("meta-title").textContent = META[key].title;
+      document.getElementById("meta-desc").textContent = META[key].desc;
+    }
+
+    tabs.forEach(t => t.addEventListener("click", () => selectDir(t.dataset.target)));
+
+    const param = new URLSearchParams(location.search).get("dir");
+    if (param && frames[param]) selectDir(param);
+  </script>
+</body>
+</html>

@@ -368,6 +368,14 @@ pub struct Settings {
     /// Explicit safety confirmation flag for `PostAction::Suspend` and `PostAction::PowerOff`.
     /// Off (`false`) by default.
     pub allow_power_actions: bool,
+    /// When `true`, completed archives (`.zip`, `.tar.*`, `.7z`, `.rar`) are automatically
+    /// unpacked into a clean subfolder. Off (`false`) by default.
+    #[serde(default)]
+    pub auto_unpack: bool,
+    /// When `true` alongside `auto_unpack`, deletes the original archive file after successful
+    /// extraction. Off (`false`) by default.
+    #[serde(default)]
+    pub delete_archive_after_unpack: bool,
     /// Configurable default output directory per file category.
     pub category_dirs: BTreeMap<Category, PathBuf>,
 }
@@ -382,6 +390,8 @@ impl Settings {
             auto_resume_on_startup: false,
             keep_cookies_for_resume: false,
             allow_power_actions: false,
+            auto_unpack: false,
+            delete_archive_after_unpack: false,
             category_dirs: default_category_dirs(base_downloads_dir),
         }
     }

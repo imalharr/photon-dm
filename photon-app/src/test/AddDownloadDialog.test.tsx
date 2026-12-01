@@ -22,6 +22,7 @@ vi.mock("../api/tauri", () => ({
     listHostLimits: () => mockListHostLimits(),
     pickDirectory: vi.fn().mockResolvedValue(null),
     pickTorrentFiles: vi.fn().mockResolvedValue([]),
+    checkDiskSpace: vi.fn().mockResolvedValue(null),
   },
 }));
 

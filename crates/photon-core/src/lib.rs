@@ -4,6 +4,7 @@
 pub mod category;
 pub mod checksum;
 pub mod db;
+pub mod disk;
 pub mod error;
 pub mod ipc;
 pub mod manager;
@@ -11,6 +12,7 @@ pub mod models;
 pub mod post_action;
 pub mod schedule;
 pub mod torrent;
+pub mod unpack;
 
 use std::path::PathBuf;
 
@@ -19,6 +21,7 @@ pub use crate::checksum::{
     ChecksumAlgorithm, ChecksumResult, ExpectedChecksum, compute_file_digest, verify_file_checksum,
 };
 pub use crate::db::{Database, LATEST_SCHEMA_VERSION};
+pub use crate::disk::{DiskSpaceInfo, check_disk_space};
 pub use crate::error::CoreError;
 pub use crate::ipc::{
     IPC_PROTOCOL_VERSION, IpcRequest, IpcResponse, IpcServerHandle, IpcStartOutcome,
@@ -35,6 +38,7 @@ pub use crate::schedule::{
     Clock, DAY_FRI, DAY_MON, DAY_SAT, DAY_SUN, DAY_THU, DAY_TUE, DAY_WED, DAYS_ALL, FakeClock,
     QueueSchedule, SystemClock, format_hhmm, parse_days_mask, parse_hhmm,
 };
+pub use crate::torrent::TorrentStreamInfo;
 
 /// Returns the default XDG data directory for Photon (`$XDG_DATA_HOME/photon` or `~/.local/share/photon`).
 #[must_use]
