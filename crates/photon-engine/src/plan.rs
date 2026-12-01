@@ -111,6 +111,7 @@ mod tests {
             etag: None,
             last_modified: None,
             filename: "file.bin".to_owned(),
+            content_type: None,
         }
     }
 
