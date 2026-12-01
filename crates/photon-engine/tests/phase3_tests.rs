@@ -779,3 +779,357 @@ async fn slow_connection_is_stolen_from_instead_of_waiting() {
         "expected slow connection to be stolen from instead of waiting ~64s, took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn slow_connection_stolen_even_when_fast_peers_finish_under_400ms() {
+    let data = random_bytes(4 * 1024 * 1024, 0x3009);
+    let expected_hash = sha256_bytes(&data);
+    let shared_data = data.clone();
+
+    // Segment 0 is crippled at 16 KiB/s (~64s for 1 MiB).
+    // All other ranges serve at full unthrottled localhost speed (finish in < 50ms).
+    let app = Router::new().route(
+        "/fast-peers.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let payload = shared_data.clone();
+            async move {
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                let Some((start, end)) = parse_range_header(&headers, payload.len()) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let slice = payload.slice(start..=end);
+                let body = if start == 0 {
+                    throttled_body(slice.clone(), 16 * 1024, 8 * 1024, None)
+                } else {
+                    Body::from(slice.clone())
+                };
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(
+                        CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", payload.len()),
+                    )
+                    .header(CONTENT_LENGTH, slice.len().to_string())
+                    .body(body)
+                    .expect("206")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dl = Downloader::new(DownloadConfig {
+        max_connections: 4,
+        min_segment_size: 1024 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        host_limits_path: Some(tmp.path().join("host_limits.json")),
+        slow_connection_threshold: Duration::from_secs(2),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let started = Instant::now();
+    let path = tokio::time::timeout(
+        Duration::from_secs(10),
+        dl.start(format!("http://{addr}/fast-peers.bin"))
+            .await_finish(),
+    )
+    .await
+    .expect("download timed out waiting on slow connection instead of stealing")
+    .expect("download should succeed");
+    let elapsed = started.elapsed();
+
+    assert_eq!(sha256_file(&path), expected_hash);
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "expected slow connection to be stolen quickly, took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn adaptive_host_limit_handles_raw_tcp_close_on_5th_connection() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let data = random_bytes(8 * 1024 * 1024, 0x3010);
+    let expected_hash = sha256_bytes(&data);
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let dropped_conns = Arc::new(AtomicUsize::new(0));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+
+    let srv_data = data.clone();
+    let srv_active = Arc::clone(&active_conns);
+    let srv_dropped = Arc::clone(&dropped_conns);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let payload = srv_data.clone();
+            let active = Arc::clone(&srv_active);
+            let dropped = Arc::clone(&srv_dropped);
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 4096];
+                let Ok(n) = stream.read(&mut req_buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req_text = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req_text.lines().next().unwrap_or("");
+                if first_line.starts_with("HEAD ") {
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    return;
+                }
+
+                // Limit concurrent GET connections to 4 by immediately closing the 5th+ TCP socket.
+                let prev = active.fetch_add(1, Ordering::SeqCst);
+                if prev >= 4 {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    dropped.fetch_add(1, Ordering::SeqCst);
+                    drop(stream);
+                    return;
+                }
+
+                struct ActiveGuard(Arc<AtomicUsize>);
+                impl Drop for ActiveGuard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = ActiveGuard(active);
+
+                let mut range_val = None;
+                for line in req_text.lines() {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("range")
+                    {
+                        range_val = Some(v.trim().to_owned());
+                    }
+                }
+                let Some(raw_range) = range_val else {
+                    return;
+                };
+                let Some(spec) = raw_range.strip_prefix("bytes=") else {
+                    return;
+                };
+                let Some((s, e)) = spec.split_once('-') else {
+                    return;
+                };
+                let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>()) else {
+                    return;
+                };
+                let slice = &payload[start..=end];
+                let header = format!(
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload.len(),
+                    slice.len()
+                );
+                if stream.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+
+                // Stream at 4 MiB/s so first 4 stay open while 5..8 arrive.
+                // Pace BEFORE writing each chunk so `_guard` drops immediately after the last byte.
+                let start_time = Instant::now();
+                let mut sent = 0u64;
+                for chunk in slice.chunks(32 * 1024) {
+                    sent += chunk.len() as u64;
+                    let target = Duration::from_secs_f64(sent as f64 / (4.0 * 1024.0 * 1024.0));
+                    let elapsed = start_time.elapsed();
+                    if target > elapsed {
+                        tokio::time::sleep(target - elapsed).await;
+                    }
+                    if stream.write_all(chunk).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+
+    let url_str = format!("http://{addr}/tcp-drop.bin");
+    let host_key = host_key_from_url(&Url::parse(&url_str).expect("url")).expect("host key");
+    let tmp = TempDir::new().expect("tempdir");
+    let dl = Downloader::new(DownloadConfig {
+        max_connections: 8,
+        min_segment_size: 512 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        host_limits_path: Some(tmp.path().join("host_limits.json")),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let path = dl
+        .start(&url_str)
+        .await_finish()
+        .await
+        .expect("download should adapt to raw TCP drop and succeed");
+    assert_eq!(sha256_file(&path), expected_hash);
+    assert!(
+        dropped_conns.load(Ordering::SeqCst) >= 4,
+        "expected excess TCP connections to be dropped"
+    );
+    assert_eq!(
+        dl.host_limit(&host_key),
+        Some(4),
+        "expected learned host limit of 4 on raw TCP drop"
+    );
+}
+
+#[tokio::test]
+async fn dynamic_set_speed_limit_throttles_down_running_download() {
+    let total_bytes: usize = 6 * 1024 * 1024;
+    let data = random_bytes(total_bytes, 0x3011);
+    let expected_hash = sha256_bytes(&data);
+    let shared_data = data.clone();
+
+    let app = Router::new().route(
+        "/throttle-down.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let payload = shared_data.clone();
+            async move {
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                let Some((start, end)) = parse_range_header(&headers, payload.len()) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let slice = payload.slice(start..=end);
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(
+                        CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", payload.len()),
+                    )
+                    .header(CONTENT_LENGTH, slice.len().to_string())
+                    .body(Body::from(slice))
+                    .expect("206")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    // Start at 6 MB/s, then drop to 1.5 MB/s after 200ms (~1.2 MB done -> remaining ~4.8 MB takes ~3.2s).
+    let dl = Downloader::new(DownloadConfig {
+        max_connections: 4,
+        min_segment_size: 512 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        speed_limit: 6_000_000,
+        host_limits_path: Some(tmp.path().join("host_limits.json")),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let started = Instant::now();
+    let handle = dl.start(format!("http://{addr}/throttle-down.bin"));
+    let ctrl = handle.controller();
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ctrl.set_speed_limit(1_500_000);
+    });
+
+    let path = handle.await_finish().await.expect("download finished");
+    let elapsed = started.elapsed();
+
+    assert_eq!(sha256_file(&path), expected_hash);
+    assert!(
+        elapsed >= Duration::from_millis(2200),
+        "expected set_speed_limit(1.5 MB/s) to slow download down to >= 2.2s, finished in {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn adaptive_host_limit_with_idle_workers_learns_exact_limit_4() {
+    let data = random_bytes(5 * 1024 * 1024, 0x3012);
+    let expected_hash = sha256_bytes(&data);
+    let shared_data = data.clone();
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let srv_active = Arc::clone(&active_conns);
+
+    let app = Router::new().route(
+        "/five-segs.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let payload = shared_data.clone();
+            let active = Arc::clone(&srv_active);
+            async move {
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                let Some((start, end)) = parse_range_header(&headers, payload.len()) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let prev = active.fetch_add(1, Ordering::SeqCst);
+                if prev >= 4 {
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let slice = payload.slice(start..=end);
+                let body = throttled_body(slice.clone(), 4 * 1024 * 1024, 32 * 1024, Some(active));
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(
+                        CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", payload.len()),
+                    )
+                    .header(CONTENT_LENGTH, slice.len().to_string())
+                    .body(body)
+                    .expect("206")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+    let url_str = format!("http://{addr}/five-segs.bin");
+    let host_key = host_key_from_url(&Url::parse(&url_str).expect("url")).expect("host key");
+
+    let tmp = TempDir::new().expect("tempdir");
+    // 5 MiB with 1 MiB min_segment_size -> 5 segments, but 8 workers (3 start idle).
+    let dl = Downloader::new(DownloadConfig {
+        max_connections: 8,
+        min_segment_size: 1024 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        host_limits_path: Some(tmp.path().join("host_limits.json")),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let path = dl
+        .start(&url_str)
+        .await_finish()
+        .await
+        .expect("download should succeed");
+    assert_eq!(sha256_file(&path), expected_hash);
+    assert_eq!(
+        dl.host_limit(&host_key),
+        Some(4),
+        "expected learned limit 4 even when idle workers existed"
+    );
+}

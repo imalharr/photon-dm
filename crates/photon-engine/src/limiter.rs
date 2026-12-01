@@ -141,6 +141,9 @@ impl SpeedLimiter {
             }
 
             let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let action = {
                 let mut guard = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
                 if guard.rate_bps == 0 {
@@ -174,7 +177,7 @@ impl SpeedLimiter {
                 AcquireAction::WaitRetry(delay) => {
                     tokio::select! {
                         () = tokio::time::sleep(delay) => {}
-                        () = notified => {}
+                        () = &mut notified => {}
                         () = wait_ctrl_stop(ctrl_rx) => {
                             return Err(signal_err(*ctrl_rx.borrow()));
                         }
@@ -186,29 +189,58 @@ impl SpeedLimiter {
                     mut wait,
                 } => {
                     let mut started = Instant::now();
+                    let mut first = true;
                     loop {
-                        let rate_notified = self.inner.notify.notified();
-                        tokio::select! {
-                            () = tokio::time::sleep(wait) => {
+                        let next_notified = self.inner.notify.notified();
+                        tokio::pin!(next_notified);
+                        if !first {
+                            next_notified.as_mut().enable();
+                            let current_rate = self.rate();
+                            if current_rate == 0 {
                                 return Ok(());
                             }
-                            () = rate_notified => {
-                                let new_rate = self.rate();
-                                if new_rate == 0 {
-                                    return Ok(());
-                                }
+                            if current_rate != rate_bps {
                                 let elapsed = started.elapsed().as_secs_f64();
                                 debt = (debt - elapsed * rate_bps as f64).max(0.0);
                                 if debt <= 0.0 {
                                     return Ok(());
                                 }
-                                rate_bps = new_rate;
+                                rate_bps = current_rate;
                                 started = Instant::now();
                                 wait = Duration::from_secs_f64(debt / rate_bps as f64);
                             }
-                            () = wait_ctrl_stop(ctrl_rx) => {
-                                return Err(signal_err(*ctrl_rx.borrow()));
+                        }
+                        let woke_by_rate = if first {
+                            first = false;
+                            tokio::select! {
+                                () = tokio::time::sleep(wait) => return Ok(()),
+                                () = &mut notified => true,
+                                () = wait_ctrl_stop(ctrl_rx) => {
+                                    return Err(signal_err(*ctrl_rx.borrow()));
+                                }
                             }
+                        } else {
+                            tokio::select! {
+                                () = tokio::time::sleep(wait) => return Ok(()),
+                                () = &mut next_notified => true,
+                                () = wait_ctrl_stop(ctrl_rx) => {
+                                    return Err(signal_err(*ctrl_rx.borrow()));
+                                }
+                            }
+                        };
+                        if woke_by_rate {
+                            let new_rate = self.rate();
+                            if new_rate == 0 {
+                                return Ok(());
+                            }
+                            let elapsed = started.elapsed().as_secs_f64();
+                            debt = (debt - elapsed * rate_bps as f64).max(0.0);
+                            if debt <= 0.0 {
+                                return Ok(());
+                            }
+                            rate_bps = new_rate;
+                            started = Instant::now();
+                            wait = Duration::from_secs_f64(debt / rate_bps as f64);
                         }
                     }
                 }

@@ -21,9 +21,6 @@ const SLOW_MEDIAN_RATIO: f64 = 0.25;
 /// Minimum median throughput (bytes/sec) required before flagging slow connections.
 const MIN_MEDIAN_FOR_SLOW_DETECTION_BPS: f64 = 1024.0;
 
-/// Minimum half-size when splitting a chronically slow segment (32 KiB).
-const SLOW_STEAL_MIN_HALF_BYTES: u64 = 32 * 1024;
-
 /// EMA smoothing factor for per-segment speed sampling.
 const SEGMENT_SPEED_EMA_ALPHA: f64 = 0.35;
 
@@ -49,6 +46,7 @@ pub(crate) struct DynamicSegment {
     pub(crate) id: usize,
     pub(crate) start: u64,
     bounds: Mutex<SegmentBounds>,
+    shrink_notify: Notify,
 }
 
 impl DynamicSegment {
@@ -64,6 +62,20 @@ impl DynamicSegment {
                 written_up_to: clamped_written,
                 not_before: None,
             }),
+            shrink_notify: Notify::new(),
+        }
+    }
+
+    /// Resolves as soon as this segment's `end_exclusive` has been shrunk to `<= current`.
+    pub(crate) async fn wait_exhausted(&self, current: u64) {
+        loop {
+            let notified = self.shrink_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.current_end_exclusive() <= current {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -181,6 +193,8 @@ impl DynamicSegment {
         } else {
             None
         };
+        drop(g);
+        self.shrink_notify.notify_waiters();
 
         Some(StealOp {
             new_start,
@@ -200,6 +214,8 @@ struct StealOp {
 enum WorkStatus {
     Queued,
     Active {
+        started_at: Instant,
+        start_written: u64,
         last_sample_time: Instant,
         last_sample_bytes: u64,
         speed_ema_bps: f64,
@@ -220,6 +236,17 @@ struct CoordinatorInner {
     current_limit: usize,
     limit_was_reduced: bool,
     last_peer_median_bps: f64,
+    completed_speeds: Vec<f64>,
+}
+
+fn median_f64(mut vals: Vec<f64>) -> f64 {
+    vals.sort_by(f64::total_cmp);
+    let mid = vals.len() / 2;
+    if vals.len().is_multiple_of(2) {
+        (vals[mid - 1] + vals[mid]) / 2.0
+    } else {
+        vals[mid]
+    }
 }
 
 impl CoordinatorInner {
@@ -265,23 +292,23 @@ impl CoordinatorInner {
             }
         }
 
-        // Compute median speed when >= 2 active segments have samples; otherwise retain last known
-        // peer median so a lone slow straggler is still detected after faster peers finish.
+        // Compute median speed when >= 2 active segments have samples; otherwise fall back to
+        // retained peer median or completed peer speeds so a lone slow straggler is still
+        // detected even when faster peers finished before the first 400ms sample window.
         let median_bps = if active_speeds.len() >= 2 {
-            let mut vals: Vec<f64> = active_speeds.iter().map(|&(_, s)| s).collect();
-            vals.sort_by(f64::total_cmp);
-            let mid = vals.len() / 2;
-            let med = if vals.len().is_multiple_of(2) {
-                (vals[mid - 1] + vals[mid]) / 2.0
-            } else {
-                vals[mid]
-            };
+            let med = median_f64(active_speeds.iter().map(|&(_, s)| s).collect());
             if med > self.last_peer_median_bps * 0.5 || self.last_peer_median_bps == 0.0 {
                 self.last_peer_median_bps = med;
             }
             med
-        } else {
+        } else if self.last_peer_median_bps > 0.0 {
             self.last_peer_median_bps
+        } else if !self.completed_speeds.is_empty() {
+            let med = median_f64(self.completed_speeds.clone());
+            self.last_peer_median_bps = med;
+            med
+        } else {
+            0.0
         };
 
         if median_bps < MIN_MEDIAN_FOR_SLOW_DETECTION_BPS {
@@ -320,6 +347,17 @@ impl CoordinatorInner {
     }
 
     fn try_claim_work_locked(&mut self, now: Instant, tracker: &ProgressTracker) -> ClaimResult {
+        if self.all_completed() {
+            return ClaimResult::AllDone;
+        }
+
+        // If concurrency was reduced while this worker was idle, retire it cleanly instead
+        // of opening another doomed request against a rate-limited host.
+        if self.live_workers > self.current_limit {
+            self.live_workers -= 1;
+            return ClaimResult::AllDone;
+        }
+
         // 1. Pull from pending queue first.
         while let Some(seg_id) = self.pending.pop_front() {
             let seg = Arc::clone(&self.segments[seg_id]);
@@ -329,6 +367,8 @@ impl CoordinatorInner {
                 continue;
             }
             self.statuses[seg_id] = WorkStatus::Active {
+                started_at: now,
+                start_written: written,
                 last_sample_time: now,
                 last_sample_bytes: written,
                 speed_ema_bps: 0.0,
@@ -346,11 +386,9 @@ impl CoordinatorInner {
         self.update_slow_detection_locked(now);
 
         // 2. Prioritize chronically slow active segments (slow for >= slow_threshold).
-        let slow_min_split = self
-            .min_segment_size
-            .clamp(1, SLOW_STEAL_MIN_HALF_BYTES)
-            .saturating_mul(2);
-
+        //    Take over the entire unreserved remainder in one shot so we do not wait another
+        //    full slow_threshold per halving; if the taken-over range is large, other idle
+        //    workers can immediately split it via standard work-stealing.
         let slow_victim = self
             .statuses
             .iter()
@@ -368,7 +406,7 @@ impl CoordinatorInner {
             .max_by_key(|&(_, rem)| rem);
 
         if let Some((victim_id, _)) = slow_victim
-            && let Some(op) = self.segments[victim_id].try_steal(slow_min_split, true)
+            && let Some(op) = self.segments[victim_id].try_steal(u64::MAX, true)
         {
             let new_seg = self.register_stolen_segment(victim_id, op, now, tracker, true);
             return ClaimResult::Work(new_seg);
@@ -419,6 +457,8 @@ impl CoordinatorInner {
         ));
         self.segments.push(Arc::clone(&new_seg));
         self.statuses.push(WorkStatus::Active {
+            started_at: now,
+            start_written: op.new_start,
             last_sample_time: now,
             last_sample_bytes: op.new_start,
             speed_ema_bps: 0.0,
@@ -516,6 +556,7 @@ impl SegmentCoordinator {
                 current_limit: workers,
                 limit_was_reduced: false,
                 last_peer_median_bps: 0.0,
+                completed_speeds: Vec::new(),
             })),
             work_notify: Arc::new(Notify::new()),
         })
@@ -534,6 +575,9 @@ impl SegmentCoordinator {
             }
 
             let notified = self.work_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
             let claim = {
                 let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
                 guard.try_claim_work_locked(Instant::now(), tracker)
@@ -544,7 +588,7 @@ impl SegmentCoordinator {
                 ClaimResult::AllDone => return Ok(None),
                 ClaimResult::Wait => {
                     tokio::select! {
-                        () = notified => {}
+                        () = &mut notified => {}
                         () = tokio::time::sleep(Duration::from_millis(250)) => {}
                         () = wait_ctrl_stop(ctrl_rx) => {
                             return Err(signal_err(*ctrl_rx.borrow()));
@@ -555,10 +599,30 @@ impl SegmentCoordinator {
         }
     }
 
-    /// Marks `seg_id` completed and wakes waiting workers if all segments are now finished.
+    /// Marks `seg_id` completed, records its throughput sample for slow-peer detection,
+    /// and wakes waiting workers if all segments are now finished.
     pub(crate) fn mark_completed(&self, seg_id: usize) {
+        let now = Instant::now();
         let should_notify = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(WorkStatus::Active {
+                started_at,
+                start_written,
+                ..
+            }) = guard.statuses.get(seg_id).cloned()
+            {
+                let written = guard.segments[seg_id].written_up_to();
+                let bytes = written.saturating_sub(start_written);
+                let dt = now.duration_since(started_at).as_secs_f64();
+                if bytes > 0 && dt > 0.0001 {
+                    let avg_bps = bytes as f64 / dt;
+                    guard.completed_speeds.push(avg_bps);
+                    let med = median_f64(guard.completed_speeds.clone());
+                    if guard.last_peer_median_bps == 0.0 || med > guard.last_peer_median_bps * 0.5 {
+                        guard.last_peer_median_bps = med;
+                    }
+                }
+            }
             if let Some(slot) = guard.statuses.get_mut(seg_id) {
                 *slot = WorkStatus::Completed;
             }
@@ -586,8 +650,19 @@ impl SegmentCoordinator {
             if guard.live_workers <= 1 {
                 false
             } else {
+                let active_others = guard
+                    .statuses
+                    .iter()
+                    .enumerate()
+                    .filter(|&(id, st)| id != seg_id && matches!(st, WorkStatus::Active { .. }))
+                    .count();
                 guard.live_workers -= 1;
-                guard.current_limit = guard.current_limit.min(guard.live_workers).max(1);
+                let target_limit = if active_others > 0 {
+                    guard.live_workers.min(active_others).max(1)
+                } else {
+                    guard.live_workers.max(1)
+                };
+                guard.current_limit = guard.current_limit.min(target_limit).max(1);
                 guard.limit_was_reduced = true;
 
                 let seg = Arc::clone(&guard.segments[seg_id]);

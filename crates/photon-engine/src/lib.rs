@@ -1011,9 +1011,19 @@ async fn execute_transfer(
     // Persist any learned per-host connection limit discovered during this transfer.
     if let Some(coord) = &coordinator
         && let Some(learned) = coord.learned_limit()
-        && let Err(err) = host_limits.record_for_url(&url, learned)
     {
-        warn!(error = %err, learned, "failed to persist learned host connection limit");
+        let store = host_limits.clone();
+        let record_url = url.clone();
+        match tokio::task::spawn_blocking(move || store.record_for_url(&record_url, learned)).await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                warn!(error = %err, learned, "failed to persist learned host connection limit");
+            }
+            Err(join_err) => {
+                warn!(error = %join_err, learned, "host limit persistence task panicked");
+            }
+        }
     }
 
     // Re-check user control signal in case cancel/pause arrived right as the transfer ended.
