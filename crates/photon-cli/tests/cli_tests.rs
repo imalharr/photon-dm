@@ -603,3 +603,146 @@ async fn cli_resume_replays_saved_auth_headers_from_sidecar() {
     );
     assert_eq!(sha256_file(&final_file), expected_hash);
 }
+
+#[tokio::test]
+async fn cli_speed_limit_and_limits_subcommand_roundtrip() {
+    use std::sync::atomic::AtomicUsize;
+
+    let total_size = 4 * 1024 * 1024usize;
+    let payload = random_bytes(total_size, 0xBEEF);
+    let expected_hash = sha256_bytes(&payload);
+    let active = Arc::new(AtomicUsize::new(0));
+
+    let shared_payload = payload.clone();
+    let shared_active = Arc::clone(&active);
+
+    let app = Router::new().route(
+        "/cli-limits.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let data = shared_payload.clone();
+            let active_conns = Arc::clone(&shared_active);
+            async move {
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, data.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                let prev = active_conns.fetch_add(1, Ordering::SeqCst);
+                if prev >= 2 {
+                    active_conns.fetch_sub(1, Ordering::SeqCst);
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+
+                struct Guard(Arc<AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let guard = Arc::new(Guard(active_conns));
+
+                let (start, end) = headers
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes="))
+                    .and_then(|s| s.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                    .unwrap_or((0, data.len() - 1));
+                let slice = data.slice(start..=end);
+                let chunk_stream =
+                    stream::unfold((slice, 0usize, guard), |(buf, pos, guard)| async move {
+                        if pos >= buf.len() {
+                            return None;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let next = (pos + 64 * 1024).min(buf.len());
+                        let chunk = buf.slice(pos..next);
+                        Some((Ok::<Bytes, std::io::Error>(chunk), (buf, next, guard)))
+                    });
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_RANGE, format!("bytes {start}-{end}/{}", data.len()))
+                    .header(CONTENT_LENGTH, (end - start + 1).to_string())
+                    .body(Body::from_stream(chunk_stream))
+                    .expect("206")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let xdg_dir = tmp.path().join("xdg_data");
+    let bin = env!("CARGO_BIN_EXE_photon");
+    let host_key = format!("127.0.0.1:{}", addr.port());
+
+    let started = std::time::Instant::now();
+    let dl_out = Command::new(bin)
+        .env("XDG_DATA_HOME", &xdg_dir)
+        .arg(format!("http://{addr}/cli-limits.bin"))
+        .arg("-o")
+        .arg(tmp.path())
+        .arg("-c")
+        .arg("4")
+        .arg("-l")
+        .arg("2M")
+        .output()
+        .await
+        .expect("run photon with -l 2M");
+    let elapsed = started.elapsed();
+
+    assert!(
+        dl_out.status.success(),
+        "download failed: {}",
+        String::from_utf8_lossy(&dl_out.stderr)
+    );
+    assert_eq!(
+        sha256_file(&tmp.path().join("cli-limits.bin")),
+        expected_hash
+    );
+    assert!(
+        elapsed >= Duration::from_millis(1400),
+        "expected -l 2M to pace 4 MiB download to >= 1.4s, took {elapsed:?}"
+    );
+
+    // `photon limits` should show the learned limit of 2 for this host.
+    let list_out = Command::new(bin)
+        .env("XDG_DATA_HOME", &xdg_dir)
+        .arg("limits")
+        .output()
+        .await
+        .expect("run photon limits");
+    assert!(list_out.status.success());
+    let list_stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(
+        list_stdout.contains(&format!("{host_key}: 2")),
+        "expected learned limit 2 for {host_key}, got:\n{list_stdout}"
+    );
+
+    // `photon limits --clear <host>` should remove it.
+    let clear_out = Command::new(bin)
+        .env("XDG_DATA_HOME", &xdg_dir)
+        .arg("limits")
+        .arg("--clear")
+        .arg(&host_key)
+        .output()
+        .await
+        .expect("run photon limits --clear");
+    assert!(clear_out.status.success());
+
+    let list_after = Command::new(bin)
+        .env("XDG_DATA_HOME", &xdg_dir)
+        .arg("limits")
+        .output()
+        .await
+        .expect("run photon limits after clear");
+    assert!(list_after.status.success());
+    let after_stdout = String::from_utf8_lossy(&list_after.stdout);
+    assert!(
+        after_stdout.contains("No learned per-host connection limits."),
+        "expected empty limits after clear, got:\n{after_stdout}"
+    );
+}

@@ -30,7 +30,8 @@
   - Implemented global and per-download token-bucket speed limiters in `crates/photon-engine/src/limiter.rs`, configurable via `DownloadConfig::{speed_limit, global_speed_limit}` and changeable while running via `DownloadHandle::set_speed_limit`, `DownloadController::set_speed_limit`, and `Downloader::set_global_speed_limit`.
   - Updated `photon-cli` with `-l`/`--limit` and the `photon limits [--clear HOST | --clear-all]` subcommand.
   - Added local throttled-server benchmark `crates/photon-engine/benches/connections.rs` comparing 1, 4, 16, and 32 connections (16 MiB at 1 MiB/s per connection: 16.00s / 4.00s / 1.00s / 0.51s) and recorded results in `README.md`.
+  - Review hardening: walked the full `reqwest::Error` source chain in `is_connection_limit_reqwest_error` so raw TCP closes/resets trigger worker retirement, recorded completed peer speeds and full-remainder slow-connection takeover with immediate `wait_exhausted` stream cancellation, fixed `Notify::notified()` lost-wakeup races in `SpeedLimiter` and `SegmentCoordinator`, retired excess idle workers on host-limit reduction, and serialized `HostLimitStore` atomic persistence with unique temp filenames on `spawn_blocking`.
 - Test results:
   - `cargo fmt --check`: pass
   - `cargo clippy --workspace --all-targets -- -D warnings`: pass
-  - `cargo test --workspace`: 55 passed, 0 failed (19 engine unit tests, 14 Phase 1 integration tests, 8 Phase 2 resume tests, 8 Phase 3 integration tests, 5 CLI tests, 1 doctest).
+  - `cargo test --workspace`: 60 passed, 0 failed (19 engine unit tests, 14 Phase 1 integration tests, 8 Phase 2 resume tests, 12 Phase 3 integration tests, 6 CLI tests, 1 doctest).

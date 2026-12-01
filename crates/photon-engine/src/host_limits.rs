@@ -5,8 +5,11 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -92,6 +95,7 @@ fn normalize_host_key(host: &str) -> String {
 pub struct HostLimitStore {
     path: Option<PathBuf>,
     hosts: Arc<Mutex<BTreeMap<String, HostLimitEntry>>>,
+    persist_lock: Arc<Mutex<()>>,
 }
 
 impl HostLimitStore {
@@ -109,6 +113,7 @@ impl HostLimitStore {
         Self {
             path: resolved,
             hosts: Arc::new(Mutex::new(loaded)),
+            persist_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -140,6 +145,7 @@ impl HostLimitStore {
             return Ok(());
         }
         let clamped = max_connections.max(1);
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = {
             let mut guard = self.hosts.lock().unwrap_or_else(|p| p.into_inner());
             guard.insert(
@@ -167,6 +173,7 @@ impl HostLimitStore {
     /// Returns `true` if an entry existed for `host`.
     pub fn clear_host(&self, host: &str) -> Result<bool, DownloadError> {
         let key = normalize_host_key(host);
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
         let (removed, snapshot) = {
             let mut guard = self.hosts.lock().unwrap_or_else(|p| p.into_inner());
             let removed = guard.remove(&key).is_some();
@@ -180,6 +187,7 @@ impl HostLimitStore {
 
     /// Removes all learned host limits and persists an empty store to disk.
     pub fn clear_all(&self) -> Result<(), DownloadError> {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|p| p.into_inner());
         let snapshot = {
             let mut guard = self.hosts.lock().unwrap_or_else(|p| p.into_inner());
             guard.clear();
@@ -255,8 +263,9 @@ fn write_host_limits_atomic(path: &Path, data: &HostLimitsFile) -> Result<(), Do
         DownloadError::Internal(format!("failed to serialize host_limits.json: {err}"))
     })?;
 
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp_os = OsString::from(path.as_os_str());
-    tmp_os.push(".tmp");
+    tmp_os.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp_path = PathBuf::from(tmp_os);
 
     {

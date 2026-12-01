@@ -136,7 +136,8 @@ pub(crate) async fn run_dynamic_segment(
         }
 
         let send_res = tokio::select! {
-            res = req.send() => Some(res),
+            res = req.send() => Some(Some(res)),
+            () = seg.wait_exhausted(current) => Some(None),
             _ = wait_for_stop(&mut ctrl_rx) => None,
         };
 
@@ -144,6 +145,11 @@ pub(crate) async fn run_dynamic_segment(
             let sig = *ctrl_rx.borrow();
             mark_stopped(&tracker, seg.id, sig);
             return Err(signal_to_error(sig));
+        };
+
+        let Some(send_res) = send_res else {
+            // Another worker took over our remaining range while we waited for the response.
+            break;
         };
 
         let resp = match send_res {
@@ -245,7 +251,8 @@ pub(crate) async fn run_dynamic_segment(
 
         while current < seg.current_end_exclusive() {
             let next_chunk = tokio::select! {
-                chunk = stream.next() => Some(chunk),
+                chunk = stream.next() => Some(Some(chunk)),
+                () = seg.wait_exhausted(current) => Some(None),
                 _ = wait_for_stop(&mut ctrl_rx) => None,
             };
 
@@ -253,6 +260,11 @@ pub(crate) async fn run_dynamic_segment(
                 let sig = *ctrl_rx.borrow();
                 mark_stopped(&tracker, seg.id, sig);
                 return Err(signal_to_error(sig));
+            };
+
+            let Some(next_chunk) = next_chunk else {
+                // Remaining range was stolen while waiting for the next chunk.
+                break;
             };
 
             match next_chunk {
@@ -753,6 +765,9 @@ fn is_connection_limit_reqwest_error(err: &reqwest::Error) -> bool {
     if err.is_connect() {
         return true;
     }
+    if error_message_indicates_connection_limit(&err.to_string()) {
+        return true;
+    }
     let mut source = err.source();
     while let Some(cause) = source {
         if let Some(io_err) = cause.downcast_ref::<std::io::Error>()
@@ -762,19 +777,29 @@ fn is_connection_limit_reqwest_error(err: &reqwest::Error) -> bool {
                     | ErrorKind::ConnectionReset
                     | ErrorKind::ConnectionAborted
                     | ErrorKind::BrokenPipe
+                    | ErrorKind::UnexpectedEof
             )
         {
             return true;
         }
+        if error_message_indicates_connection_limit(&cause.to_string()) {
+            return true;
+        }
         source = cause.source();
     }
-    // Some HTTP servers drop the TCP socket immediately without sending a response,
-    // which hyper reports as an incomplete message / closed connection on request send.
-    let msg = err.to_string().to_ascii_lowercase();
+    false
+}
+
+fn error_message_indicates_connection_limit(raw: &str) -> bool {
+    // Some HTTP servers drop or reset the TCP socket immediately without sending a response,
+    // which hyper reports on the inner source error as an incomplete message / closed connection.
+    let msg = raw.to_ascii_lowercase();
     msg.contains("connection reset")
         || msg.contains("connection refused")
         || msg.contains("connection closed before message completed")
         || msg.contains("incomplete message")
+        || msg.contains("broken pipe")
+        || msg.contains("channel closed")
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
