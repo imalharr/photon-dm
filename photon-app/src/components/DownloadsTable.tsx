@@ -261,6 +261,7 @@ export function DownloadsTable() {
           className="table-body-scroll"
           role="grid"
           aria-label="Downloads list"
+          style={{ minWidth: totalTableWidth }}
         >
           {rows.length === 0 ? (
             <div className="empty-state">

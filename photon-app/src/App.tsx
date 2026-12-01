@@ -38,7 +38,11 @@ export function App() {
 
     void api
       .listenCoreEvents((batch) => {
-        applyEventBatch(batch);
+        if (batch.resync) {
+          void refreshAll();
+        } else {
+          applyEventBatch(batch);
+        }
       })
       .then((fn) => {
         unlistenEvents = fn;

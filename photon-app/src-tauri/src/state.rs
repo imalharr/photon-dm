@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use photon_core::{Category, IpcServerHandle, Manager, Settings};
@@ -181,10 +182,24 @@ impl AppSettings {
     /// Splits the unified payload back into `photon-core` [`Settings`] and [`UiSettings`].
     #[must_use]
     pub fn into_parts(self) -> (Settings, UiSettings) {
+        let default_dir_trimmed = self.default_download_dir.trim();
+        let default_download_dir = if default_dir_trimmed.is_empty() {
+            photon_core::default_downloads_dir()
+        } else {
+            PathBuf::from(default_dir_trimmed)
+        };
         let category_dirs = self
             .category_dirs
             .into_iter()
-            .map(|(cat, path)| (cat, PathBuf::from(path)))
+            .map(|(cat, path)| {
+                let trimmed = path.trim();
+                let resolved = if trimmed.is_empty() {
+                    default_download_dir.clone()
+                } else {
+                    PathBuf::from(trimmed)
+                };
+                (cat, resolved)
+            })
             .collect();
         let core = Settings {
             global_speed_limit: self.global_speed_limit,
@@ -195,7 +210,7 @@ impl AppSettings {
             category_dirs,
         };
         let ui = UiSettings {
-            default_download_dir: PathBuf::from(self.default_download_dir),
+            default_download_dir,
             start_minimized_to_tray: self.start_minimized_to_tray,
             close_to_tray: self.close_to_tray,
             notifications_enabled: self.notifications_enabled,
@@ -215,6 +230,8 @@ pub struct AppState {
     pub ui_settings: UiSettingsStore,
     /// Running Unix-socket IPC server handle, kept alive until app exit.
     pub ipc_handle: Mutex<Option<IpcServerHandle>>,
+    /// Whether the system tray icon initialized successfully.
+    tray_available: AtomicBool,
 }
 
 impl AppState {
@@ -225,7 +242,19 @@ impl AppState {
             manager,
             ui_settings,
             ipc_handle: Mutex::new(None),
+            tray_available: AtomicBool::new(false),
         }
+    }
+
+    /// Records whether the system tray initialized successfully.
+    pub fn set_tray_available(&self, available: bool) {
+        self.tray_available.store(available, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if the system tray is active and can restore a hidden window.
+    #[must_use]
+    pub fn is_tray_available(&self) -> bool {
+        self.tray_available.load(Ordering::Relaxed)
     }
 
     /// Stores the active IPC server handle.

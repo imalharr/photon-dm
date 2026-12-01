@@ -720,4 +720,81 @@ mod tests {
             vec!["https://example.com/a.iso", "https://example.com/b.iso"]
         );
     }
+
+    #[test]
+    fn settings_empty_category_dir_falls_back_to_default_download_dir() {
+        let (_tmp, state) = test_state();
+        let mut settings = svc_get_settings(&state);
+        let default_dir = settings.default_download_dir.clone();
+        settings
+            .category_dirs
+            .insert(Category::Video, "   ".to_owned());
+
+        let saved = svc_update_settings(&state, settings).expect("save settings");
+        assert_eq!(
+            saved
+                .category_dirs
+                .get(&Category::Video)
+                .map(String::as_str),
+            Some(default_dir.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_urls_returns_metadata_and_handles_invalid_urls() {
+        use axum::Router;
+        use axum::http::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH};
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+
+        let app = Router::new().route(
+            "/release",
+            get(|| async {
+                (
+                    [
+                        (ACCEPT_RANGES, "bytes"),
+                        (CONTENT_LENGTH, "4096"),
+                        (
+                            CONTENT_DISPOSITION,
+                            "attachment; filename=\"photon.tar.xz\"",
+                        ),
+                    ],
+                    vec![0u8; 4096],
+                )
+                    .into_response()
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (_tmp, state) = test_state();
+        let good_url = format!("http://{addr}/release");
+        let bad_url = "ftp://invalid.example/file.bin".to_owned();
+
+        let outcomes =
+            svc_probe_urls(&state, vec![good_url.clone(), bad_url.clone()], Vec::new()).await;
+
+        server.abort();
+
+        assert_eq!(outcomes.len(), 2);
+        let good = &outcomes[0];
+        assert_eq!(good.url, good_url);
+        assert!(good.error.is_none());
+        let info = good.info.as_ref().expect("probe info");
+        assert_eq!(info.filename, "photon.tar.xz");
+        assert_eq!(info.size, Some(4096));
+        assert!(info.resumable);
+        assert_eq!(info.category, Category::Archives);
+
+        let bad = &outcomes[1];
+        assert_eq!(bad.url, bad_url);
+        assert!(bad.info.is_none());
+        assert!(bad.error.is_some());
+    }
 }
