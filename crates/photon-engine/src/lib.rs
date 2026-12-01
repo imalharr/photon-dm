@@ -354,6 +354,7 @@ async fn run_download(
         Ok(_) => match *ctrl_rx.borrow() {
             ControlSignal::Cancel => Err(DownloadError::Cancelled),
             ControlSignal::Pause => Err(DownloadError::Paused),
+            ControlSignal::Abort => Err(DownloadError::Internal("download aborted".to_owned())),
             ControlSignal::Run => Ok(()),
         },
         Err(err) => {
@@ -448,7 +449,7 @@ async fn execute_segmented(
                     // Stop all sibling segment tasks cleanly so none are orphaned.
                     ctrl_tx.send_if_modified(|sig| {
                         if *sig == ControlSignal::Run {
-                            *sig = ControlSignal::Pause;
+                            *sig = ControlSignal::Abort;
                             true
                         } else {
                             false
@@ -464,7 +465,7 @@ async fn execute_segmented(
                 }
                 ctrl_tx.send_if_modified(|sig| {
                     if *sig == ControlSignal::Run {
-                        *sig = ControlSignal::Pause;
+                        *sig = ControlSignal::Abort;
                         true
                     } else {
                         false
@@ -494,6 +495,7 @@ fn check_control_error(ctrl_rx: &watch::Receiver<ControlSignal>) -> Option<Downl
         ControlSignal::Run => None,
         ControlSignal::Pause => Some(DownloadError::Paused),
         ControlSignal::Cancel => Some(DownloadError::Cancelled),
+        ControlSignal::Abort => Some(DownloadError::Internal("download aborted".to_owned())),
     }
 }
 
