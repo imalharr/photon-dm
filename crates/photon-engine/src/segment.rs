@@ -155,6 +155,16 @@ pub(crate) async fn run_segment(
             });
         }
 
+        if status == StatusCode::RANGE_NOT_SATISFIABLE && validators.is_resuming {
+            tracker.set_segment_state(spec.id, SegmentState::Failed);
+            return Err(DownloadError::RemoteFileChanged {
+                reason: format!(
+                    "server returned HTTP 416 Range Not Satisfiable for segment {} (remote file likely shrank)",
+                    spec.id
+                ),
+            });
+        }
+
         if status != StatusCode::PARTIAL_CONTENT {
             tracker.set_segment_state(spec.id, SegmentState::Failed);
             return Err(DownloadError::HttpStatus {
@@ -398,6 +408,14 @@ pub(crate) async fn run_single(
                     });
                 }
                 return Err(DownloadError::RangeNotHonored { segment_id: SEG_ID });
+            }
+            if status == StatusCode::RANGE_NOT_SATISFIABLE && validators.is_resuming {
+                tracker.set_segment_state(SEG_ID, SegmentState::Failed);
+                return Err(DownloadError::RemoteFileChanged {
+                    reason:
+                        "server returned HTTP 416 Range Not Satisfiable on resume (remote file likely shrank)"
+                            .to_owned(),
+                });
             }
             if status != StatusCode::PARTIAL_CONTENT {
                 tracker.set_segment_state(SEG_ID, SegmentState::Failed);

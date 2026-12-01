@@ -228,6 +228,8 @@ pub struct ResumeInfo {
     pub last_modified: Option<String>,
     /// Per-segment progress (clamped to the real `.part` file length).
     pub segments: Vec<SidecarSegment>,
+    /// Configuration snapshot recorded in the sidecar, if readable.
+    pub config: Option<SidecarConfig>,
     /// `true` if the `.part` file on disk was shorter than the sidecar claimed.
     pub clamped_to_part_len: bool,
 }
@@ -246,6 +248,7 @@ impl ResumeInfo {
             etag: None,
             last_modified: None,
             segments: Vec::new(),
+            config: None,
             clamped_to_part_len: false,
         }
     }
@@ -319,6 +322,7 @@ pub fn inspect_part(part_path: impl AsRef<Path>) -> ResumeInfo {
             etag: state.etag,
             last_modified: state.last_modified,
             segments: Vec::new(),
+            config: Some(state.config),
             clamped_to_part_len: false,
         };
     }
@@ -339,6 +343,7 @@ pub fn inspect_part(part_path: impl AsRef<Path>) -> ResumeInfo {
             etag: state.etag,
             last_modified: state.last_modified,
             segments: state.segments,
+            config: Some(state.config),
             clamped_to_part_len: clamped,
         };
     }
@@ -355,6 +360,7 @@ pub fn inspect_part(part_path: impl AsRef<Path>) -> ResumeInfo {
         etag: state.etag,
         last_modified: state.last_modified,
         segments: state.segments,
+        config: Some(state.config),
         clamped_to_part_len: clamped,
     }
 }
@@ -550,6 +556,7 @@ pub(crate) struct CheckpointTracker {
     state: Arc<Mutex<SidecarState>>,
     written: Arc<Vec<AtomicU64>>,
     last_persisted: Arc<Mutex<Vec<u64>>>,
+    checkpoint_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CheckpointTracker {
@@ -562,6 +569,7 @@ impl CheckpointTracker {
             state: Arc::new(Mutex::new(state)),
             written: Arc::new(written),
             last_persisted: Arc::new(Mutex::new(initial_offsets)),
+            checkpoint_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -573,15 +581,18 @@ impl CheckpointTracker {
     }
 
     /// Persists a crash-safe checkpoint:
-    /// 1. Snapshot current `written_up_to` offsets.
-    /// 2. If `!force` and no offset changed since the last checkpoint, do nothing.
-    /// 3. Call `writer.sync_data().await` so every byte up to the snapshot is on disk.
-    /// 4. Atomically write the updated sidecar JSON and fsync the directory.
+    /// 1. Acquire the checkpoint serialization lock.
+    /// 2. Snapshot current `written_up_to` offsets.
+    /// 3. If `!force` and no offset changed since the last checkpoint, do nothing.
+    /// 4. Call `writer.sync_data().await` so every byte up to the snapshot is on disk.
+    /// 5. Atomically write the updated sidecar JSON and fsync the directory.
     pub(crate) async fn checkpoint(
         &self,
         writer: &PartWriter,
         force: bool,
     ) -> Result<bool, DownloadError> {
+        let _guard = self.checkpoint_lock.lock().await;
+
         let snapshot: Vec<u64> = self
             .written
             .iter()

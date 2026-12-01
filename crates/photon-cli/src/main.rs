@@ -61,12 +61,11 @@ enum Command {
             short = 'c',
             long = "connections",
             value_name = "CONNECTIONS",
-            default_value_t = DEFAULT_MAX_CONNECTIONS,
             value_parser = parse_connections
         )]
-        connections: usize,
+        connections: Option<usize>,
 
-        /// Extra HTTP header in "Key: Value" format (repeatable).
+        /// Extra HTTP header in "Key: Value" format (repeatable; overrides headers saved in sidecar).
         #[arg(long = "header", value_name = "K: V", value_parser = parse_header)]
         headers: Vec<(String, String)>,
     },
@@ -122,12 +121,29 @@ async fn main() -> ExitCode {
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .map_or_else(|| PathBuf::from("."), PathBuf::from);
-            let config = DownloadConfig {
-                max_connections: connections,
-                extra_headers: headers,
+            let mut config = DownloadConfig {
                 output_dir,
                 ..DownloadConfig::default()
             };
+            if let Some(saved) = inspect_part(&part_file).config {
+                config.max_connections = saved.max_connections.clamp(1, MAX_CONNECTIONS_LIMIT);
+                if saved.min_segment_size > 0 {
+                    config.min_segment_size = saved.min_segment_size;
+                }
+                if !saved.user_agent.is_empty() {
+                    config.user_agent = saved.user_agent;
+                }
+                if saved.timeout_ms > 0 {
+                    config.timeout = Duration::from_millis(saved.timeout_ms);
+                }
+                config.extra_headers = saved.extra_headers;
+            }
+            if let Some(conns) = connections {
+                config.max_connections = conns;
+            }
+            if !headers.is_empty() {
+                config.extra_headers = headers;
+            }
             let downloader = match Downloader::new(config) {
                 Ok(d) => d,
                 Err(err) => {

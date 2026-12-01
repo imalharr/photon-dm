@@ -672,3 +672,371 @@ async fn truncated_part_file_clamps_progress_and_resumes_correctly() {
 
     assert_eq!(sha256_file(&final_path), expected_hash);
 }
+
+#[tokio::test]
+async fn single_connection_pause_resume_with_last_modified_if_range() {
+    let total_size = 2 * 1024 * 1024usize;
+    let data = random_bytes(total_size, 0x7777);
+    let expected_hash = sha256_bytes(&data);
+    let last_modified = "Wed, 21 Oct 2015 07:28:00 GMT";
+
+    let bytes_sent = Arc::new(AtomicU64::new(0));
+    let throttle = Arc::new(AtomicBool::new(true));
+    let seen_if_ranges: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let shared_data = data.clone();
+    let shared_sent = Arc::clone(&bytes_sent);
+    let shared_throttle = Arc::clone(&throttle);
+    let shared_if_ranges = Arc::clone(&seen_if_ranges);
+
+    let app = Router::new().route(
+        "/single-lm.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let payload = shared_data.clone();
+            let sent = Arc::clone(&shared_sent);
+            let slow = Arc::clone(&shared_throttle);
+            let if_ranges = Arc::clone(&shared_if_ranges);
+            async move {
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(LAST_MODIFIED, last_modified)
+                        .body(Body::empty())
+                        .expect("head");
+                }
+
+                if let Some(ir) = headers.get(IF_RANGE).and_then(|v| v.to_str().ok()) {
+                    if_ranges.lock().expect("lock").push(ir.to_owned());
+                }
+
+                let is_slow = slow.load(Ordering::Relaxed);
+                if let Some((start, end)) = parse_range_header(&headers, payload.len()) {
+                    let slice = payload.slice(start..=end);
+                    let chunk_stream = stream::unfold(
+                        (slice, 0usize, sent, is_slow),
+                        |(buf, pos, sent, is_slow)| async move {
+                            if pos >= buf.len() {
+                                return None;
+                            }
+                            if is_slow {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            let next = (pos + 64 * 1024).min(buf.len());
+                            let chunk = buf.slice(pos..next);
+                            sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            Some((
+                                Ok::<Bytes, std::io::Error>(chunk),
+                                (buf, next, sent, is_slow),
+                            ))
+                        },
+                    );
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(LAST_MODIFIED, last_modified)
+                        .header(
+                            CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", payload.len()),
+                        )
+                        .header(CONTENT_LENGTH, (end - start + 1).to_string())
+                        .body(Body::from_stream(chunk_stream))
+                        .expect("206")
+                } else {
+                    let chunk_stream = stream::unfold(
+                        (payload.clone(), 0usize, sent, is_slow),
+                        |(buf, pos, sent, is_slow)| async move {
+                            if pos >= buf.len() {
+                                return None;
+                            }
+                            if is_slow {
+                                tokio::time::sleep(Duration::from_millis(20)).await;
+                            }
+                            let next = (pos + 64 * 1024).min(buf.len());
+                            let chunk = buf.slice(pos..next);
+                            sent.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                            Some((
+                                Ok::<Bytes, std::io::Error>(chunk),
+                                (buf, next, sent, is_slow),
+                            ))
+                        },
+                    );
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(LAST_MODIFIED, last_modified)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .body(Body::from_stream(chunk_stream))
+                        .expect("200")
+                }
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let downloader = Downloader::new(DownloadConfig {
+        max_connections: 1,
+        min_segment_size: 1024 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let handle = downloader.start(format!("http://{addr}/single-lm.bin"));
+    let mut rx = handle.progress();
+    while rx.borrow().bytes_done < 256 * 1024 {
+        rx.changed().await.expect("progress open");
+    }
+    handle.pause();
+    assert!(matches!(
+        handle.await_finish().await,
+        Err(DownloadError::Paused)
+    ));
+
+    bytes_sent.store(0, Ordering::Relaxed);
+    throttle.store(false, Ordering::Relaxed);
+
+    let part_file = tmp.path().join("single-lm.bin.part");
+    let final_path = downloader
+        .resume(&part_file)
+        .await_finish()
+        .await
+        .expect("single-connection resume should succeed");
+
+    assert_eq!(sha256_file(&final_path), expected_hash);
+    assert!(bytes_sent.load(Ordering::Relaxed) < total_size as u64);
+
+    let irs = seen_if_ranges.lock().expect("lock");
+    assert!(
+        !irs.is_empty() && irs.iter().all(|v| v == last_modified),
+        "expected If-Range to fall back to Last-Modified, got: {irs:?}"
+    );
+}
+
+#[tokio::test]
+async fn range_not_satisfiable_416_on_resume_triggers_clean_restart() {
+    let v1 = random_bytes(4 * 1024 * 1024, 0x8888);
+    let v2 = random_bytes(512 * 1024, 0x9999);
+    let expected_v2_hash = sha256_bytes(&v2);
+
+    // Phase 0: serve v1.
+    // Phase 1: HEAD still reports v1 size (race), GET returns 416 Range Not Satisfiable
+    //          and advances phase to 2 (serving smaller v2).
+    let phase = Arc::new(AtomicU64::new(0));
+    let throttle = Arc::new(AtomicBool::new(true));
+
+    let shared_v1 = v1.clone();
+    let shared_v2 = v2.clone();
+    let shared_phase = Arc::clone(&phase);
+    let shared_throttle = Arc::clone(&throttle);
+
+    let app = Router::new().route(
+        "/shrink-416.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let d1 = shared_v1.clone();
+            let d2 = shared_v2.clone();
+            let ph = Arc::clone(&shared_phase);
+            let slow = Arc::clone(&shared_throttle);
+            async move {
+                let p = ph.load(Ordering::SeqCst);
+                let data = if p < 2 { d1 } else { d2 };
+
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, data.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+
+                if p == 1 && headers.get(RANGE).is_some() {
+                    ph.store(2, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                        .header(CONTENT_RANGE, format!("bytes */{}", 512 * 1024))
+                        .body(Body::empty())
+                        .expect("416");
+                }
+
+                let is_slow = slow.load(Ordering::Relaxed);
+                if let Some((start, end)) = parse_range_header(&headers, data.len()) {
+                    let slice = data.slice(start..=end);
+                    let chunk_stream = stream::unfold(
+                        (slice, 0usize, is_slow),
+                        |(buf, pos, is_slow)| async move {
+                            if pos >= buf.len() {
+                                return None;
+                            }
+                            if is_slow {
+                                tokio::time::sleep(Duration::from_millis(15)).await;
+                            }
+                            let next = (pos + 64 * 1024).min(buf.len());
+                            let chunk = buf.slice(pos..next);
+                            Some((Ok::<Bytes, std::io::Error>(chunk), (buf, next, is_slow)))
+                        },
+                    );
+                    Response::builder()
+                        .status(StatusCode::PARTIAL_CONTENT)
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(CONTENT_RANGE, format!("bytes {start}-{end}/{}", data.len()))
+                        .header(CONTENT_LENGTH, (end - start + 1).to_string())
+                        .body(Body::from_stream(chunk_stream))
+                        .expect("206")
+                } else {
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(CONTENT_LENGTH, data.len().to_string())
+                        .body(Body::from(data))
+                        .expect("200")
+                }
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let downloader = Downloader::new(DownloadConfig {
+        max_connections: 4,
+        min_segment_size: 1024 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let handle = downloader.start(format!("http://{addr}/shrink-416.bin"));
+    let mut rx = handle.progress();
+    while rx.borrow().bytes_done < 512 * 1024 {
+        rx.changed().await.expect("progress open");
+    }
+    handle.pause();
+    assert!(matches!(
+        handle.await_finish().await,
+        Err(DownloadError::Paused)
+    ));
+
+    phase.store(1, Ordering::SeqCst);
+    throttle.store(false, Ordering::Relaxed);
+
+    let part_file = tmp.path().join("shrink-416.bin.part");
+    let resume_handle = downloader.resume(&part_file);
+    let resume_rx = resume_handle.progress();
+    let final_path = resume_handle
+        .await_finish()
+        .await
+        .expect("416 on resume should trigger clean restart and succeed");
+
+    assert_eq!(sha256_file(&final_path), expected_v2_hash);
+    assert!(
+        resume_rx
+            .borrow()
+            .restarted_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("416")),
+        "expected restarted_reason mentioning 416, got: {:?}",
+        resume_rx.borrow().restarted_reason
+    );
+}
+
+#[tokio::test]
+async fn remote_size_change_without_validators_restarts_cleanly() {
+    let v1 = random_bytes(2 * 1024 * 1024, 0xAAAA);
+    let v2 = random_bytes(3 * 1024 * 1024, 0xBBBB);
+    let expected_v2_hash = sha256_bytes(&v2);
+
+    let current = Arc::new(Mutex::new(v1));
+    let throttle = Arc::new(AtomicBool::new(true));
+
+    let shared_cur = Arc::clone(&current);
+    let shared_throttle = Arc::clone(&throttle);
+
+    let app = Router::new().route(
+        "/no-validators.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let cur = Arc::clone(&shared_cur);
+            let slow = Arc::clone(&shared_throttle);
+            async move {
+                let data = cur.lock().expect("lock").clone();
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, data.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                let Some((start, end)) = parse_range_header(&headers, data.len()) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                let slice = data.slice(start..=end);
+                let is_slow = slow.load(Ordering::Relaxed);
+                let chunk_stream =
+                    stream::unfold((slice, 0usize, is_slow), |(buf, pos, is_slow)| async move {
+                        if pos >= buf.len() {
+                            return None;
+                        }
+                        if is_slow {
+                            tokio::time::sleep(Duration::from_millis(15)).await;
+                        }
+                        let next = (pos + 64 * 1024).min(buf.len());
+                        let chunk = buf.slice(pos..next);
+                        Some((Ok::<Bytes, std::io::Error>(chunk), (buf, next, is_slow)))
+                    });
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_RANGE, format!("bytes {start}-{end}/{}", data.len()))
+                    .header(CONTENT_LENGTH, (end - start + 1).to_string())
+                    .body(Body::from_stream(chunk_stream))
+                    .expect("206")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let downloader = Downloader::new(DownloadConfig {
+        max_connections: 2,
+        min_segment_size: 1024 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let handle = downloader.start(format!("http://{addr}/no-validators.bin"));
+    let mut rx = handle.progress();
+    while rx.borrow().bytes_done < 256 * 1024 {
+        rx.changed().await.expect("progress open");
+    }
+    handle.pause();
+    assert!(matches!(
+        handle.await_finish().await,
+        Err(DownloadError::Paused)
+    ));
+
+    // Grow remote file with no ETag or Last-Modified headers.
+    *current.lock().expect("lock") = v2;
+    throttle.store(false, Ordering::Relaxed);
+
+    let part_file = tmp.path().join("no-validators.bin.part");
+    let resume_handle = downloader.resume(&part_file);
+    let resume_rx = resume_handle.progress();
+    let final_path = resume_handle
+        .await_finish()
+        .await
+        .expect("size change without validators should restart cleanly");
+
+    assert_eq!(sha256_file(&final_path), expected_v2_hash);
+    assert!(
+        resume_rx
+            .borrow()
+            .restarted_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("size changed")),
+        "expected restarted_reason mentioning size changed, got: {:?}",
+        resume_rx.borrow().restarted_reason
+    );
+}

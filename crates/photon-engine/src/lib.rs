@@ -775,6 +775,13 @@ async fn execute_transfer(
             let _ = checkpoint.remove_sidecar().await;
             Ok(TransferOutcome::RestartRequired { reason })
         }
+        Err(DownloadError::RemoteFileChanged { reason }) => {
+            let _ = writer.discard().await;
+            let _ = checkpoint.remove_sidecar().await;
+            tracker.finish_status(DownloadStatus::Failed);
+            error!(%reason, "remote file changed mid-download; discarded partial file");
+            Err(DownloadError::RemoteFileChanged { reason })
+        }
         Err(DownloadError::Cancelled) => {
             if let Err(io_err) = writer.discard().await {
                 error!(error = %io_err, "failed to remove .part file after cancel");
