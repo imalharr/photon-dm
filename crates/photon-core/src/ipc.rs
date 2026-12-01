@@ -1,7 +1,7 @@
 //! JSON-lines local IPC server and client over a Unix domain socket.
 
 use std::fmt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -289,7 +289,13 @@ pub async fn start_ipc_server(
         std::fs::create_dir_all(parent)?;
     }
 
-    if socket_path.exists() {
+    if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
+        if !meta.file_type().is_socket() {
+            return Err(CoreError::Ipc(format!(
+                "refusing to overwrite non-socket path '{}'",
+                socket_path.display()
+            )));
+        }
         if is_instance_running(&socket_path).await {
             return Ok(IpcStartOutcome::AlreadyRunning);
         }
@@ -297,11 +303,10 @@ pub async fn start_ipc_server(
             path = %socket_path.display(),
             "removing stale IPC socket before binding"
         );
-        let _ = std::fs::remove_file(&socket_path);
+        std::fs::remove_file(&socket_path)?;
     }
 
-    let listener = UnixListener::bind(&socket_path)?;
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
+    let listener = bind_private_unix_socket(&socket_path)?;
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let path_for_task = socket_path.clone();
@@ -439,4 +444,43 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
     let text = String::from_utf8(buf)
         .map_err(|err| CoreError::Ipc(format!("invalid UTF-8 in IPC frame: {err}")))?;
     Ok(text.trim_end_matches(['\r', '\n']).to_owned())
+}
+
+/// Binds a Unix socket with `0600` permissions without exposing a looser-permission window.
+///
+/// Creates a private `0700` sibling staging directory, binds the socket inside it, sets `0600`
+/// permissions, and atomically renames the socket into place before removing the staging dir.
+/// Falls back to direct bind + chmod only if the staging path would approach the Linux `sun_path`
+/// 108-byte limit.
+fn bind_private_unix_socket(socket_path: &Path) -> Result<UnixListener, CoreError> {
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+
+    let short_id = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let staging_dir = parent.join(format!(".photon-{short_id}"));
+    let staging_sock = staging_dir.join("s");
+
+    if staging_sock.as_os_str().len() < 100 {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging_dir)?;
+        let bind_result = (|| -> Result<UnixListener, CoreError> {
+            let listener = UnixListener::bind(&staging_sock)?;
+            std::fs::set_permissions(&staging_sock, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::rename(&staging_sock, socket_path)?;
+            Ok(listener)
+        })();
+        let _ = std::fs::remove_dir(&staging_dir);
+        if bind_result.is_err() {
+            let _ = std::fs::remove_file(&staging_sock);
+            let _ = std::fs::remove_dir(&staging_dir);
+        }
+        return bind_result;
+    }
+
+    let listener = UnixListener::bind(socket_path)?;
+    std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))?;
+    Ok(listener)
 }

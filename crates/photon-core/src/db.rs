@@ -391,9 +391,23 @@ WHERE id = ?1
     }
 
     /// Resets failure/completion fields when retrying a download.
-    pub fn reset_for_retry(&self, id: &str) -> Result<(), CoreError> {
+    ///
+    /// When `reset_bytes` is `true` (for example after `ChecksumMismatch` or `Cancelled`),
+    /// `bytes_done` is also reset to `0`.
+    pub fn reset_for_retry(&self, id: &str, reset_bytes: bool) -> Result<(), CoreError> {
         let conn = self.lock();
-        let changed = conn.execute(
+        let sql = if reset_bytes {
+            r#"
+UPDATE downloads
+SET status = 'queued',
+    bytes_done = 0,
+    error = NULL,
+    finished_at = NULL,
+    checksum_actual = NULL,
+    file_missing = 0
+WHERE id = ?1
+"#
+        } else {
             r#"
 UPDATE downloads
 SET status = 'queued',
@@ -402,9 +416,9 @@ SET status = 'queued',
     checksum_actual = NULL,
     file_missing = 0
 WHERE id = ?1
-"#,
-            params![id],
-        )?;
+"#
+        };
+        let changed = conn.execute(sql, params![id])?;
         if changed == 0 {
             return Err(CoreError::NotFound {
                 kind: "download",

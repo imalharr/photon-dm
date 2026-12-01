@@ -7,13 +7,13 @@ use std::time::Duration;
 
 use photon_engine::{
     DownloadConfig, DownloadController, DownloadError, DownloadOptions, DownloadStatus, Downloader,
-    SpeedLimiter, sidecar_path,
+    SpeedLimiter, sanitize_filename, sidecar_path,
 };
 use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
-use crate::category::classify;
+use crate::category::{Category, classify};
 use crate::checksum::{ChecksumResult, ExpectedChecksum, verify_file_checksum};
 use crate::db::{Database, unix_now_secs};
 use crate::error::CoreError;
@@ -176,8 +176,8 @@ impl Manager {
         });
 
         let manager = Self { inner };
-        manager.run_startup_recovery()?;
         if config.start_scheduler {
+            manager.run_startup_recovery()?;
             manager.spawn_scheduler_loop(config.schedule_tick, shutdown_rx);
             manager.wake_scheduler();
         }
@@ -259,9 +259,16 @@ impl Manager {
         };
         let had_cookies = cookie_value.is_some();
 
+        let sanitized_filename = req
+            .filename_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_filename);
+
         let category = req.category.unwrap_or_else(|| {
             classify(
-                req.filename_hint.as_deref(),
+                sanitized_filename.as_deref(),
                 Some(url_trimmed),
                 req.mime_type.as_deref(),
             )
@@ -292,7 +299,7 @@ impl Manager {
             id: id.clone(),
             url: url_trimmed.to_owned(),
             final_url: None,
-            filename: req.filename_hint.filter(|s| !s.trim().is_empty()),
+            filename: sanitized_filename,
             dir,
             size: req.size_hint,
             bytes_done: 0,
@@ -508,9 +515,10 @@ impl Manager {
         }
 
         if delete_file && let Some(name) = &dl.filename {
-            let final_path = dl.dir.join(name);
+            let safe_name = sanitize_filename(name);
+            let final_path = dl.dir.join(&safe_name);
             let _ = std::fs::remove_file(&final_path);
-            remove_partial_files(&dl.dir, name);
+            remove_partial_files(&dl.dir, &safe_name);
         }
 
         self.inner.db.delete_download(id)?;
@@ -550,7 +558,22 @@ impl Manager {
             });
         }
 
-        self.inner.db.reset_for_retry(id)?;
+        let reset_bytes = matches!(
+            dl.status,
+            DownloadState::ChecksumMismatch
+                | DownloadState::Cancelled
+                | DownloadState::Completed
+                | DownloadState::Verified
+        );
+        if dl.status == DownloadState::ChecksumMismatch
+            && let Some(name) = &dl.filename
+        {
+            let safe_name = sanitize_filename(name);
+            let _ = std::fs::remove_file(dl.dir.join(&safe_name));
+            remove_partial_files(&dl.dir, &safe_name);
+        }
+
+        self.inner.db.reset_for_retry(id, reset_bytes)?;
         self.emit_download_updated(id);
         self.wake_scheduler();
         Ok(())
@@ -631,6 +654,12 @@ impl Manager {
         self.inner
             .db
             .move_download_to_queue(download_id, &queue.id)?;
+        {
+            let mut rt = self.lock_runtime();
+            if let Some(task) = rt.active.get_mut(download_id) {
+                task.queue_id = queue.id.clone();
+            }
+        }
         self.emit_download_updated(download_id);
         self.wake_scheduler();
         Ok(())
@@ -738,6 +767,11 @@ impl Manager {
         {
             let mut rt = self.lock_runtime();
             rt.queue_limiters.remove(&queue.id);
+            for task in rt.active.values_mut() {
+                if task.queue_id == queue.id {
+                    task.queue_id = DEFAULT_QUEUE_ID.to_owned();
+                }
+            }
         }
         let _ = self
             .inner
@@ -1078,6 +1112,7 @@ impl Manager {
         let manager = self.clone();
         let dl_id = dl.id.clone();
         let dl_url = dl.url.clone();
+        let initial_category = dl.category;
         let queue_id = queue.id.clone();
         let checksum_expected = dl.checksum_expected.clone();
 
@@ -1100,7 +1135,9 @@ impl Manager {
                     };
 
                     if state.is_active() {
-                        let detected_cat = if ev.filename.is_some() || ev.content_type.is_some() {
+                        let detected_cat = if initial_category == Category::Other
+                            && (ev.filename.is_some() || ev.content_type.is_some())
+                        {
                             Some(classify(
                                 ev.filename.as_deref(),
                                 Some(&progress_url),
@@ -1137,9 +1174,12 @@ impl Manager {
             let result = handle.await_finish().await;
             progress_task.abort();
 
-            let stop_reason = {
+            let (final_queue_id, stop_reason) = {
                 let mut rt = manager.lock_runtime();
-                rt.active.remove(&dl_id).and_then(|t| t.stop_reason)
+                match rt.active.remove(&dl_id) {
+                    Some(task) => (task.queue_id, task.stop_reason),
+                    None => (queue_id, None),
+                }
             };
 
             match result {
@@ -1189,7 +1229,7 @@ impl Manager {
                         rt.memory_cookies.remove(&dl_id);
                     }
                     manager.emit_download_updated(&dl_id);
-                    manager.check_queue_completed(&queue_id);
+                    manager.check_queue_completed(&final_queue_id);
                 }
                 Err(DownloadError::Paused) => {
                     let next_state = match stop_reason {
@@ -1282,7 +1322,8 @@ impl Manager {
 }
 
 fn remove_partial_files(dir: &Path, filename: &str) {
-    let part = dir.join(format!("{filename}.part"));
+    let safe_name = sanitize_filename(filename);
+    let part = dir.join(format!("{safe_name}.part"));
     let sidecar = sidecar_path(&part);
     let _ = std::fs::remove_file(&part);
     let _ = std::fs::remove_file(&sidecar);

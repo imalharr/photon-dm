@@ -7,7 +7,7 @@
 - Transport: Unix stream socket (`AF_UNIX`, `SOCK_STREAM`).
 - Default path: `$XDG_RUNTIME_DIR/photon.sock`.
 - Fallback path (when `XDG_RUNTIME_DIR` is unset or empty): `/tmp/photon-<uid>.sock`, where `<uid>` is the effective numeric user ID from `geteuid()`.
-- Permissions: the server sets mode `0600` (owner read/write only) on the socket file immediately after binding.
+- Permissions: the server binds the socket inside a private `0700` staging directory, sets mode `0600` (owner read/write only), and atomically renames it into place so the socket is never exposed with looser permissions. Existing non-socket files at the target path are rejected rather than unlinked.
 - Framing: UTF-8 JSON-lines (one JSON object terminated by `\n` per request and per response). Maximum line length is 1 MiB (`1048576` bytes). Multiple request/response exchanges may occur over a single connection.
 
 ## Single-Instance Detection and Stale Socket Cleanup
