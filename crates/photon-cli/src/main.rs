@@ -109,6 +109,7 @@ async fn main() -> ExitCode {
     tokio::pin!(ctrl_c);
 
     let mut cancelled_by_user = false;
+    let mut progress_open = true;
     let mut finish_fut = Box::pin(handle.await_finish());
 
     let result = loop {
@@ -116,10 +117,12 @@ async fn main() -> ExitCode {
             res = &mut finish_fut => {
                 break res;
             }
-            changed = progress_rx.changed() => {
+            changed = progress_rx.changed(), if progress_open => {
                 if changed.is_ok() {
                     let snapshot = progress_rx.borrow().clone();
                     update_bar(&bar, &snapshot);
+                } else {
+                    progress_open = false;
                 }
             }
             sig = &mut ctrl_c, if !cancelled_by_user => {
@@ -176,10 +179,12 @@ fn update_bar(bar: &ProgressBar, event: &ProgressEvent) {
             bar.set_message("Probing URL...");
         }
         DownloadStatus::Downloading => {
-            if let Some(total) = event.total
-                && total > 0
-            {
-                let pct = (event.bytes_done as f64 / total as f64 * 100.0).min(100.0);
+            if let Some(total) = event.total {
+                let pct = if total > 0 {
+                    (event.bytes_done as f64 / total as f64 * 100.0).min(100.0)
+                } else {
+                    100.0
+                };
                 let total_mib = total as f64 / MIB;
                 let eta = format_eta(total.saturating_sub(event.bytes_done), event.speed_bps);
                 bar.set_message(format!(

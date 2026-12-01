@@ -64,7 +64,7 @@ pub async fn probe_url(
                     %url,
                     "HEAD probe reported Content-Length: 0; verifying with GET Range: bytes=0-0"
                 );
-                return probe_with_range_get(client, url, ctrl_rx).await;
+                return probe_with_range_get(client, url, Some(&head_probe), ctrl_rx).await;
             }
             debug!(
                 final_url = %head_probe.final_url,
@@ -80,7 +80,7 @@ pub async fn probe_url(
                 %url,
                 "HEAD probe returned non-success status; falling back to GET Range: bytes=0-0"
             );
-            probe_with_range_get(client, url, ctrl_rx).await
+            probe_with_range_get(client, url, None, ctrl_rx).await
         }
         Err(err) => {
             warn!(
@@ -88,7 +88,7 @@ pub async fn probe_url(
                 %url,
                 "HEAD probe failed; falling back to GET Range: bytes=0-0"
             );
-            probe_with_range_get(client, url, ctrl_rx).await
+            probe_with_range_get(client, url, None, ctrl_rx).await
         }
     }
 }
@@ -96,6 +96,7 @@ pub async fn probe_url(
 async fn probe_with_range_get(
     client: &Client,
     url: &Url,
+    head_fallback: Option<&ProbeResult>,
     ctrl_rx: &mut watch::Receiver<ControlSignal>,
 ) -> Result<ProbeResult, DownloadError> {
     check_control(ctrl_rx)?;
@@ -120,9 +121,16 @@ async fn probe_with_range_get(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_content_range_total)
             .or(Some(0));
-        let etag = header_string(&resp, ETAG);
-        let last_modified = header_string(&resp, LAST_MODIFIED);
-        let filename = extract_filename(&resp, &final_url);
+        let etag =
+            header_string(&resp, ETAG).or_else(|| head_fallback.and_then(|h| h.etag.clone()));
+        let last_modified = header_string(&resp, LAST_MODIFIED)
+            .or_else(|| head_fallback.and_then(|h| h.last_modified.clone()));
+        let has_cd = resp.headers().contains_key(CONTENT_DISPOSITION);
+        let filename = if !has_cd && let Some(head) = head_fallback {
+            head.filename.clone()
+        } else {
+            extract_filename(&resp, &final_url)
+        };
         drop(resp);
         return Ok(ProbeResult {
             final_url,
@@ -142,12 +150,15 @@ async fn probe_with_range_get(
     }
 
     let (content_length, accept_ranges) = if status == StatusCode::PARTIAL_CONTENT {
-        let total = resp
+        match resp
             .headers()
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
-            .and_then(parse_content_range_total);
-        (total, true)
+            .and_then(parse_content_range)
+        {
+            Some((_, _, total)) => (total, true),
+            None => (None, false),
+        }
     } else {
         let len = parse_content_length(&resp);
         (len, false)
@@ -218,9 +229,14 @@ fn header_string(resp: &Response, name: reqwest::header::HeaderName) -> Option<S
         .filter(|s| !s.is_empty())
 }
 
-/// Parses the total length from a `Content-Range` header such as `bytes 0-0/12345`.
+/// Parses the total length from a byte `Content-Range` header such as `bytes 0-0/12345` or `bytes */0`.
 pub(crate) fn parse_content_range_total(header: &str) -> Option<u64> {
-    let (_, total_part) = header.trim().rsplit_once('/')?;
+    let trimmed = header.trim();
+    let (unit, rest) = trimmed.split_once(' ')?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (_, total_part) = rest.trim().rsplit_once('/')?;
     let total_part = total_part.trim();
     if total_part == "*" {
         return None;
@@ -500,6 +516,7 @@ fn control_to_error(signal: ControlSignal) -> DownloadError {
     match signal {
         ControlSignal::Pause => DownloadError::Paused,
         ControlSignal::Cancel => DownloadError::Cancelled,
+        ControlSignal::Abort => DownloadError::Internal("download aborted".to_owned()),
         ControlSignal::Run => DownloadError::Internal("unexpected run signal".to_owned()),
     }
 }
@@ -548,5 +565,10 @@ mod tests {
         assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, 0, None)));
         assert_eq!(parse_content_range("bytes 10-5/100"), None);
         assert_eq!(parse_content_range("items 0-5/10"), None);
+
+        assert_eq!(parse_content_range_total("bytes 0-0/12345"), Some(12345));
+        assert_eq!(parse_content_range_total("bytes */0"), Some(0));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total("items 0-0/100"), None);
     }
 }

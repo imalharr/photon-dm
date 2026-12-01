@@ -1,20 +1,20 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::Router;
 use axum::body::Body;
 use axum::extract::State;
 use axum::http::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, RANGE,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, LOCATION, RANGE, RETRY_AFTER,
 };
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use bytes::Bytes;
 use futures_util::stream;
-use photon_engine::{DownloadConfig, DownloadError, DownloadStatus, Downloader};
+use photon_engine::{DownloadConfig, DownloadError, DownloadStatus, Downloader, SegmentState};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use sha2::{Digest, Sha256};
@@ -694,4 +694,326 @@ async fn retry_resumes_from_last_written_byte() {
         1,
         "segment 0 should not restart from 0 after writing 512 KiB"
     );
+}
+
+#[tokio::test]
+async fn retries_429_with_retry_after_seconds_and_http_date() {
+    let data = random_bytes(2 * 1024 * 1024, 0x4290);
+    let expected_hash = sha256_bytes(&data);
+    let attempts_per_start: Arc<Mutex<HashMap<usize, usize>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+
+    let shared_data = data.clone();
+    let shared_attempts = Arc::clone(&attempts_per_start);
+
+    let app = Router::new().route(
+        "/ratelimited.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let payload = shared_data.clone();
+            let counts = Arc::clone(&shared_attempts);
+            async move {
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                let Some((start, end)) = parse_range_header(&headers, payload.len()) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+
+                let attempt = {
+                    let mut map = counts.lock().expect("lock");
+                    let entry = map.entry(start).or_insert(0);
+                    *entry += 1;
+                    *entry
+                };
+
+                if attempt == 1 {
+                    // Segment 0 gets numeric Retry-After: 1; segment 1 gets HTTP-date ~1s in future.
+                    let retry_val = if start == 0 {
+                        "1".to_owned()
+                    } else {
+                        httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(1))
+                    };
+                    return Response::builder()
+                        .status(StatusCode::TOO_MANY_REQUESTS)
+                        .header(RETRY_AFTER, retry_val)
+                        .body(Body::empty())
+                        .expect("429");
+                }
+
+                let slice = payload.slice(start..=end);
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(
+                        CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", payload.len()),
+                    )
+                    .header(CONTENT_LENGTH, slice.len().to_string())
+                    .body(Body::from(slice))
+                    .expect("206")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dl = Downloader::new(DownloadConfig {
+        max_connections: 2,
+        min_segment_size: 1024 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let started = Instant::now();
+    let path = dl
+        .start(format!("http://{addr}/ratelimited.bin"))
+        .await_finish()
+        .await
+        .expect("should recover from 429 with Retry-After");
+
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "expected Retry-After delay to be respected, elapsed: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(sha256_file(&path), expected_hash);
+}
+
+#[tokio::test]
+async fn zero_byte_file_preserves_head_filename_and_succeeds() {
+    let app = Router::new().route(
+        "/empty",
+        any(move |method: Method, headers: HeaderMap| async move {
+            if method == Method::HEAD {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_LENGTH, "0")
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(CONTENT_DISPOSITION, r#"attachment; filename="empty.txt""#)
+                    .body(Body::empty())
+                    .expect("head");
+            }
+            if headers.contains_key(RANGE) {
+                return Response::builder()
+                    .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                    .header(CONTENT_RANGE, "bytes */0")
+                    .body(Body::empty())
+                    .expect("416");
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_LENGTH, "0")
+                .body(Body::empty())
+                .expect("200 empty")
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dl = Downloader::new(DownloadConfig {
+        output_dir: tmp.path().to_path_buf(),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let path = dl
+        .start(format!("http://{addr}/empty"))
+        .await_finish()
+        .await
+        .expect("zero-byte file should succeed");
+
+    assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("empty.txt"));
+    assert_eq!(std::fs::metadata(&path).expect("metadata").len(), 0);
+}
+
+#[tokio::test]
+async fn redirect_determines_final_filename() {
+    let data = random_bytes(256 * 1024, 0x3020);
+    let expected_hash = sha256_bytes(&data);
+    let state = RangeState {
+        data,
+        range_requests: Arc::new(Mutex::new(0)),
+        content_disposition: None,
+        block_head: false,
+    };
+
+    let app = Router::new()
+        .route(
+            "/dl",
+            any(|| async {
+                Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(LOCATION, "/files/redirected.bin")
+                    .body(Body::empty())
+                    .expect("redirect")
+            }),
+        )
+        .route(
+            "/files/redirected.bin",
+            any(range_handler).with_state(state),
+        );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dl = Downloader::new(DownloadConfig {
+        output_dir: tmp.path().to_path_buf(),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let path = dl
+        .start(format!("http://{addr}/dl"))
+        .await_finish()
+        .await
+        .expect("redirected download should succeed");
+
+    assert_eq!(
+        path.file_name().and_then(|n| n.to_str()),
+        Some("redirected.bin")
+    );
+    assert_eq!(sha256_file(&path), expected_hash);
+}
+
+#[tokio::test]
+async fn sibling_failure_aborts_without_marking_paused() {
+    let data = random_bytes(4 * 1024 * 1024, 0xAB07);
+    let shared = data.clone();
+
+    let app = Router::new().route(
+        "/partial-fail.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let payload = shared.clone();
+            async move {
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                let Some((start, end)) = parse_range_header(&headers, payload.len()) else {
+                    return StatusCode::BAD_REQUEST.into_response();
+                };
+                if start == 0 {
+                    // Segment 0 fails fatally with HTTP 200 instead of 206.
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .body(Body::from(payload))
+                        .expect("200");
+                }
+                // Sibling segments trickle slowly so they are aborted while active.
+                let slice = payload.slice(start..=end);
+                let chunk_stream = stream::unfold((slice, 0usize), |(buf, pos)| async move {
+                    if pos >= buf.len() {
+                        return None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let next = (pos + 16 * 1024).min(buf.len());
+                    let chunk = buf.slice(pos..next);
+                    Some((Ok::<Bytes, std::io::Error>(chunk), (buf, next)))
+                });
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(
+                        CONTENT_RANGE,
+                        format!("bytes {start}-{end}/{}", payload.len()),
+                    )
+                    .header(CONTENT_LENGTH, (end - start + 1).to_string())
+                    .body(Body::from_stream(chunk_stream))
+                    .expect("slow 206")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dl = Downloader::new(DownloadConfig {
+        max_connections: 4,
+        min_segment_size: 1024 * 1024,
+        output_dir: tmp.path().to_path_buf(),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let handle = dl.start(format!("http://{addr}/partial-fail.bin"));
+    let progress_rx = handle.progress();
+    let err = handle
+        .await_finish()
+        .await
+        .expect_err("segment 0 failure must fail download");
+    assert!(matches!(
+        err,
+        DownloadError::RangeNotHonored { segment_id: 0 }
+    ));
+
+    let final_event = progress_rx.borrow().clone();
+    assert_eq!(final_event.status, DownloadStatus::Failed);
+    for seg in &final_event.segments {
+        assert_ne!(
+            seg.state,
+            SegmentState::Paused,
+            "sibling segment {} must not be marked Paused on fatal error",
+            seg.id
+        );
+    }
+}
+
+#[tokio::test]
+async fn extra_headers_forwarded_on_requests() {
+    let data = random_bytes(128 * 1024, 0xAEAD);
+    let expected_hash = sha256_bytes(&data);
+    let shared = data.clone();
+
+    let app = Router::new().route(
+        "/auth.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let payload = shared.clone();
+            async move {
+                let authorized = headers.get("x-photon-token").and_then(|v| v.to_str().ok())
+                    == Some("secret-123");
+                if !authorized {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, payload.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(CONTENT_LENGTH, payload.len().to_string())
+                    .body(Body::from(payload))
+                    .expect("200")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dl = Downloader::new(DownloadConfig {
+        extra_headers: vec![("X-Photon-Token".to_owned(), "secret-123".to_owned())],
+        output_dir: tmp.path().to_path_buf(),
+        ..DownloadConfig::default()
+    })
+    .expect("downloader");
+
+    let path = dl
+        .start(format!("http://{addr}/auth.bin"))
+        .await_finish()
+        .await
+        .expect("download with extra header should succeed");
+
+    assert_eq!(sha256_file(&path), expected_hash);
 }

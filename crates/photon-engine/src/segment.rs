@@ -34,6 +34,8 @@ pub enum ControlSignal {
     Pause,
     /// Stop cleanly and delete `.part` file.
     Cancel,
+    /// Internal stop triggered when a sibling segment fails fatally.
+    Abort,
 }
 
 /// Downloads a single byte range segment with strict `206` / `Content-Range` verification and retries.
@@ -124,7 +126,10 @@ pub async fn run_segment(
             });
         }
 
-        validate_content_range(spec.id, &resp, current, end, Some(total_size))?;
+        if let Err(err) = validate_content_range(spec.id, &resp, current, end, Some(total_size)) {
+            tracker.set_segment_state(spec.id, SegmentState::Failed);
+            return Err(err);
+        }
 
         let mut stream = resp.bytes_stream();
         let mut stream_err: Option<String> = None;
@@ -157,7 +162,10 @@ pub async fn run_segment(
                         });
                     }
 
-                    writer.write_at(current, chunk).await?;
+                    if let Err(err) = writer.write_at(current, chunk).await {
+                        tracker.set_segment_state(spec.id, SegmentState::Failed);
+                        return Err(err);
+                    }
                     current += chunk_len;
                     tracker.record_bytes(spec.id, chunk_len);
                 }
@@ -173,7 +181,16 @@ pub async fn run_segment(
 
         if current > end {
             // Confirm server did not send trailing bytes beyond the requested range.
-            if let Some(Ok(extra)) = stream.next().await
+            let trailing = tokio::select! {
+                next = stream.next() => Some(next),
+                _ = wait_for_stop(&mut ctrl_rx) => None,
+            };
+            let Some(trailing) = trailing else {
+                let sig = *ctrl_rx.borrow();
+                mark_stopped(&tracker, spec.id, sig);
+                return Err(signal_to_error(sig));
+            };
+            if let Some(Ok(extra)) = trailing
                 && !extra.is_empty()
             {
                 tracker.set_segment_state(spec.id, SegmentState::Failed);
@@ -314,10 +331,15 @@ pub async fn run_single(
                     url: url.to_string(),
                 });
             }
-            if let Some(total) = total_size
-                && total > 0
-            {
-                validate_content_range(SEG_ID, &resp, current, total - 1, Some(total))?;
+            let validation = match total_size {
+                Some(total) if total > 0 => {
+                    validate_content_range(SEG_ID, &resp, current, total - 1, Some(total))
+                }
+                _ => validate_content_range_start(SEG_ID, &resp, current),
+            };
+            if let Err(err) = validation {
+                tracker.set_segment_state(SEG_ID, SegmentState::Failed);
+                return Err(err);
             }
         } else if !status.is_success() {
             tracker.set_segment_state(SEG_ID, SegmentState::Failed);
@@ -358,7 +380,10 @@ pub async fn run_single(
                             actual: current.saturating_add(chunk_len),
                         });
                     }
-                    writer.write_at(current, chunk).await?;
+                    if let Err(err) = writer.write_at(current, chunk).await {
+                        tracker.set_segment_state(SEG_ID, SegmentState::Failed);
+                        return Err(err);
+                    }
                     current += chunk_len;
                     tracker.record_bytes(SEG_ID, chunk_len);
                 }
@@ -439,6 +464,43 @@ fn validate_content_range(
     };
 
     if start != expected_start || end != expected_end || !total_matches {
+        return Err(DownloadError::InvalidContentRange {
+            segment_id,
+            expected: expected_desc,
+            actual: raw.to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_content_range_start(
+    segment_id: usize,
+    resp: &Response,
+    expected_start: u64,
+) -> Result<(), DownloadError> {
+    let expected_desc = format!("bytes {expected_start}-*/*");
+    let Some(raw) = resp
+        .headers()
+        .get(CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return Err(DownloadError::InvalidContentRange {
+            segment_id,
+            expected: expected_desc,
+            actual: "<missing>".to_owned(),
+        });
+    };
+
+    let Some((start, _, _)) = parse_content_range(raw) else {
+        return Err(DownloadError::InvalidContentRange {
+            segment_id,
+            expected: expected_desc,
+            actual: raw.to_owned(),
+        });
+    };
+
+    if start != expected_start {
         return Err(DownloadError::InvalidContentRange {
             segment_id,
             expected: expected_desc,
@@ -549,7 +611,7 @@ fn mark_stopped(tracker: &ProgressTracker, segment_id: usize, sig: ControlSignal
     let state = match sig {
         ControlSignal::Pause => SegmentState::Paused,
         ControlSignal::Cancel => SegmentState::Cancelled,
-        ControlSignal::Run => SegmentState::Failed,
+        ControlSignal::Abort | ControlSignal::Run => SegmentState::Failed,
     };
     tracker.set_segment_state(segment_id, state);
 }
@@ -558,6 +620,9 @@ fn signal_to_error(sig: ControlSignal) -> DownloadError {
     match sig {
         ControlSignal::Pause => DownloadError::Paused,
         ControlSignal::Cancel => DownloadError::Cancelled,
+        ControlSignal::Abort => {
+            DownloadError::Internal("aborted due to sibling failure".to_owned())
+        }
         ControlSignal::Run => DownloadError::Internal("unexpected run signal".to_owned()),
     }
 }
