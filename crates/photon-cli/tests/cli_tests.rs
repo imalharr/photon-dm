@@ -496,3 +496,110 @@ async fn cli_url_auto_resumes_existing_part_and_sidecar() {
         "auto-resume should transfer fewer bytes than total size"
     );
 }
+
+#[tokio::test]
+async fn cli_resume_replays_saved_auth_headers_from_sidecar() {
+    let total_size = 4 * 1024 * 1024usize;
+    let payload = random_bytes(total_size, 0xCAFE);
+    let expected_hash = sha256_bytes(&payload);
+
+    let throttle = Arc::new(AtomicBool::new(true));
+    let shared_payload = payload.clone();
+    let shared_throttle = Arc::clone(&throttle);
+
+    let app = Router::new().route(
+        "/auth-resume.bin",
+        any(move |method: Method, headers: HeaderMap| {
+            let data = shared_payload.clone();
+            let slow = Arc::clone(&shared_throttle);
+            async move {
+                let token = headers.get("x-photon-token").and_then(|v| v.to_str().ok());
+                if token != Some("resume-secret") {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                if method == Method::HEAD {
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_LENGTH, data.len().to_string())
+                        .header(ACCEPT_RANGES, "bytes")
+                        .header(ETAG, "\"auth-v1\"")
+                        .body(Body::empty())
+                        .expect("head");
+                }
+                let (start, end) = headers
+                    .get(RANGE)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.strip_prefix("bytes="))
+                    .and_then(|s| s.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                    .unwrap_or((0, data.len() - 1));
+                let slice = data.slice(start..=end);
+                let is_slow = slow.load(Ordering::Relaxed);
+                let chunk_stream =
+                    stream::unfold((slice, 0usize, is_slow), |(buf, pos, is_slow)| async move {
+                        if pos >= buf.len() {
+                            return None;
+                        }
+                        if is_slow {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        let next = (pos + 64 * 1024).min(buf.len());
+                        let chunk = buf.slice(pos..next);
+                        Some((Ok::<Bytes, std::io::Error>(chunk), (buf, next, is_slow)))
+                    });
+                Response::builder()
+                    .status(StatusCode::PARTIAL_CONTENT)
+                    .header(ACCEPT_RANGES, "bytes")
+                    .header(ETAG, "\"auth-v1\"")
+                    .header(CONTENT_RANGE, format!("bytes {start}-{end}/{}", data.len()))
+                    .header(CONTENT_LENGTH, (end - start + 1).to_string())
+                    .body(Body::from_stream(chunk_stream))
+                    .expect("206")
+            }
+        }),
+    );
+    let addr = spawn_server(app).await;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let part_file = tmp.path().join("auth-resume.bin.part");
+    let final_file = tmp.path().join("auth-resume.bin");
+    let bin = env!("CARGO_BIN_EXE_photon");
+
+    let mut child = Command::new(bin)
+        .arg(format!("http://{addr}/auth-resume.bin"))
+        .arg("-o")
+        .arg(tmp.path())
+        .arg("-c")
+        .arg("2")
+        .arg("--header")
+        .arg("X-Photon-Token: resume-secret")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn photon CLI");
+
+    tokio::time::sleep(Duration::from_millis(1300)).await;
+    let pid = child.id().expect("child pid");
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(pid.to_string())
+        .status()
+        .await;
+    let _ = child.wait().await;
+
+    throttle.store(false, Ordering::Relaxed);
+
+    // Resume WITHOUT passing --header again; CLI must replay headers saved in the sidecar.
+    let resume_out = Command::new(bin)
+        .arg("resume")
+        .arg(&part_file)
+        .output()
+        .await
+        .expect("run photon resume");
+    assert!(
+        resume_out.status.success(),
+        "photon resume should replay saved auth headers, stderr: {}",
+        String::from_utf8_lossy(&resume_out.stderr)
+    );
+    assert_eq!(sha256_file(&final_file), expected_hash);
+}
