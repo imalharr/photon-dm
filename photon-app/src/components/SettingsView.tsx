@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { FolderOpen, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { ChevronRight, FolderOpen, RefreshCw, Trash2 } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import {
@@ -9,25 +9,186 @@ import {
   type Category,
   type ThemeMode,
 } from "../types";
+import { formatSpeed } from "../utils/format";
+import {
+  CAP_SPEED_PRESETS,
+  YIELD_SPEED_PRESETS,
+  inferSpeedInput,
+  speedInputToBps,
+  type SpeedInputState,
+} from "../utils/speed";
+import { SpeedLimitField } from "./SpeedLimitField";
+import { ToggleSwitch } from "./ToggleSwitch";
+
+const MIN_YIELD_BPS = 64 * 1024;
+const DEFAULT_YIELD_BPS = 1_048_576;
 
 export function SettingsView() {
   const settings = useAppStore((s) => s.settings);
   const hostLimits = useAppStore((s) => s.hostLimits);
+  const bandwidthYield = useAppStore((s) => s.bandwidthYield);
+  const ytdlpStatus = useAppStore((s) => s.ytdlpStatus);
   const setSettings = useAppStore((s) => s.setSettings);
   const refreshHostLimits = useAppStore((s) => s.refreshHostLimits);
+  const refreshYtdlpStatus = useAppStore((s) => s.refreshYtdlpStatus);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const [draft, setDraft] = useState<AppSettings | null>(settings);
-  const [speedKib, setSpeedKib] = useState(0);
+  const [speedInput, setSpeedInput] = useState<SpeedInputState>(() =>
+    settings
+      ? inferSpeedInput(settings.global_speed_limit)
+      : { value: 0, unit: "kib" },
+  );
+  const [globalSpeedBps, setGlobalSpeedBps] = useState<number>(
+    settings ? settings.global_speed_limit : 0,
+  );
+  const [yieldInput, setYieldInput] = useState<SpeedInputState>(() =>
+    settings
+      ? inferSpeedInput(settings.bandwidth_yield_limit_bps ?? DEFAULT_YIELD_BPS)
+      : { value: 1024, unit: "kib" },
+  );
+  const [yieldSpeedBps, setYieldSpeedBps] = useState<number>(
+    settings ? (settings.bandwidth_yield_limit_bps ?? DEFAULT_YIELD_BPS) : DEFAULT_YIELD_BPS,
+  );
+  const [yieldProcessesText, setYieldProcessesText] = useState(
+    settings ? (settings.bandwidth_yield_processes ?? []).join(", ") : "",
+  );
+  const [categoriesOpen, setCategoriesOpen] = useState(false);
+  const [checkingYtdlp, setCheckingYtdlp] = useState(false);
   const [saving, setSaving] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const initializedRef = useRef(Boolean(settings));
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedFadeRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const latestRef = useRef({
+    draft,
+    globalSpeedBps,
+    yieldSpeedBps,
+    yieldProcessesText,
+  });
+  latestRef.current = {
+    draft,
+    globalSpeedBps,
+    yieldSpeedBps,
+    yieldProcessesText,
+  };
+
   useEffect(() => {
-    if (settings) {
+    if (settings && !initializedRef.current) {
+      initializedRef.current = true;
       setDraft(settings);
-      setSpeedKib(Math.round(settings.global_speed_limit / 1024));
+      setSpeedInput(inferSpeedInput(settings.global_speed_limit));
+      setGlobalSpeedBps(settings.global_speed_limit);
+      const rawYieldBps = settings.bandwidth_yield_limit_bps ?? DEFAULT_YIELD_BPS;
+      setYieldInput(inferSpeedInput(rawYieldBps));
+      setYieldSpeedBps(rawYieldBps);
+      setYieldProcessesText((settings.bandwidth_yield_processes ?? []).join(", "));
     }
   }, [settings]);
+
+  useEffect(() => {
+    void refreshYtdlpStatus();
+  }, [refreshYtdlpStatus]);
+
+  useEffect(() => {
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      if (savedFadeRef.current) clearTimeout(savedFadeRef.current);
+    };
+  }, []);
+
+  const persistNow = useCallback(
+    async (
+      nextDraft: AppSettings,
+      nextGlobalBps: number,
+      nextYieldBps: number,
+      nextYieldProcs: string,
+      shouldRefreshYtdlp = false,
+    ) => {
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      setSaving(true);
+      setErrorMsg(null);
+      try {
+        const safeConns = Number.isFinite(nextDraft.default_max_connections)
+          ? Math.max(1, Math.min(32, Math.floor(nextDraft.default_max_connections)))
+          : 8;
+        const safeSpeed = Number.isFinite(nextGlobalBps)
+          ? Math.max(0, Math.round(nextGlobalBps))
+          : 0;
+        const safeYieldBps = Number.isFinite(nextYieldBps)
+          ? Math.max(MIN_YIELD_BPS, Math.round(nextYieldBps))
+          : DEFAULT_YIELD_BPS;
+        const yieldProcesses = nextYieldProcs
+          .split(",")
+          .map((s) => s.trim())
+          .filter((s) => s.length > 0);
+        const ytdlpPath = nextDraft.ytdlp_path?.trim() || null;
+        const payload: AppSettings = {
+          ...nextDraft,
+          default_max_connections: safeConns,
+          global_speed_limit: safeSpeed,
+          bandwidth_yield_limit_bps: safeYieldBps,
+          bandwidth_yield_processes: yieldProcesses,
+          ytdlp_path: ytdlpPath,
+          language: "en",
+        };
+        const saved = await api.updateSettings(payload);
+        setSettings(saved);
+        if (shouldRefreshYtdlp) {
+          void refreshYtdlpStatus();
+        }
+        setStatusMsg("Saved");
+        if (savedFadeRef.current) clearTimeout(savedFadeRef.current);
+        savedFadeRef.current = setTimeout(() => setStatusMsg(null), 1800);
+      } catch (err) {
+        const message = String(err);
+        setErrorMsg(message);
+        pushToast({ kind: "error", message });
+      } finally {
+        setSaving(false);
+      }
+    },
+    [setSettings, refreshYtdlpStatus, pushToast],
+  );
+
+  const schedulePersist = useCallback(
+    (
+      nextDraft: AppSettings,
+      nextGlobalBps: number,
+      nextYieldBps: number,
+      nextYieldProcs: string,
+      shouldRefreshYtdlp = false,
+    ) => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+      debounceRef.current = setTimeout(() => {
+        void persistNow(
+          nextDraft,
+          nextGlobalBps,
+          nextYieldBps,
+          nextYieldProcs,
+          shouldRefreshYtdlp,
+        );
+      }, 280);
+    },
+    [persistNow],
+  );
+
+  const flushPending = () => {
+    if (!debounceRef.current || !latestRef.current.draft) return;
+    const {
+      draft: d,
+      globalSpeedBps: gs,
+      yieldSpeedBps: ys,
+      yieldProcessesText: yp,
+    } = latestRef.current;
+    void persistNow(d, gs, ys, yp, false);
+  };
 
   if (!draft) {
     return (
@@ -40,59 +201,76 @@ export function SettingsView() {
   const updateField = <K extends keyof AppSettings>(
     key: K,
     value: AppSettings[K],
+    immediate = false,
+    shouldRefreshYtdlp = false,
   ) => {
-    setDraft((prev) => (prev ? { ...prev, [key]: value } : prev));
+    const nextDraft = { ...draft, [key]: value };
+    setDraft(nextDraft);
+    latestRef.current = {
+      ...latestRef.current,
+      draft: nextDraft,
+    };
+    if (immediate) {
+      void persistNow(
+        nextDraft,
+        globalSpeedBps,
+        yieldSpeedBps,
+        yieldProcessesText,
+        shouldRefreshYtdlp,
+      );
+    } else {
+      schedulePersist(
+        nextDraft,
+        globalSpeedBps,
+        yieldSpeedBps,
+        yieldProcessesText,
+        shouldRefreshYtdlp,
+      );
+    }
   };
 
-  const updateCategoryDir = (cat: Category, dir: string) => {
-    setDraft((prev) =>
-      prev
-        ? {
-            ...prev,
-            category_dirs: {
-              ...prev.category_dirs,
-              [cat]: dir,
-            },
-          }
-        : prev,
-    );
+  const updateCategoryDir = (cat: Category, dir: string, immediate = false) => {
+    const nextDraft: AppSettings = {
+      ...draft,
+      category_dirs: {
+        ...draft.category_dirs,
+        [cat]: dir,
+      },
+    };
+    setDraft(nextDraft);
+    latestRef.current = {
+      ...latestRef.current,
+      draft: nextDraft,
+    };
+    if (immediate) {
+      void persistNow(nextDraft, globalSpeedBps, yieldSpeedBps, yieldProcessesText);
+    } else {
+      schedulePersist(nextDraft, globalSpeedBps, yieldSpeedBps, yieldProcessesText);
+    }
   };
 
   const browseDefaultDir = async () => {
     const picked = await api.pickDirectory(draft.default_download_dir || undefined);
-    if (picked) updateField("default_download_dir", picked);
+    if (picked) updateField("default_download_dir", picked, true);
   };
 
   const browseCategoryDir = async (cat: Category) => {
     const picked = await api.pickDirectory(draft.category_dirs[cat] || undefined);
-    if (picked) updateCategoryDir(cat, picked);
+    if (picked) updateCategoryDir(cat, picked, true);
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setErrorMsg(null);
-    setStatusMsg(null);
+  const browseYtdlpBinary = async () => {
+    if (typeof api.pickExecutable !== "function") return;
+    const picked = await api.pickExecutable(draft.ytdlp_path || undefined);
+    if (picked) updateField("ytdlp_path", picked, true, true);
+  };
+
+  const handleCheckYtdlp = async () => {
+    setCheckingYtdlp(true);
     try {
-      const safeConns = Number.isFinite(draft.default_max_connections)
-        ? Math.max(1, Math.min(32, Math.floor(draft.default_max_connections)))
-        : 8;
-      const safeSpeed = Number.isFinite(speedKib)
-        ? Math.max(0, Math.round(speedKib * 1024))
-        : 0;
-      const payload: AppSettings = {
-        ...draft,
-        default_max_connections: safeConns,
-        global_speed_limit: safeSpeed,
-        language: "en",
-      };
-      const saved = await api.updateSettings(payload);
-      setSettings(saved);
-      setStatusMsg("Settings saved.");
-    } catch (err) {
-      setErrorMsg(String(err));
+      await refreshYtdlpStatus();
     } finally {
-      setSaving(false);
+      setCheckingYtdlp(false);
     }
   };
 
@@ -102,266 +280,449 @@ export function SettingsView() {
     try {
       await api.clearHostLimits();
       await refreshHostLimits();
-      setStatusMsg("Learned host connection limits cleared.");
+      setStatusMsg("Learned host limits cleared");
+      pushToast({ kind: "success", message: "Learned host limits cleared" });
+      if (savedFadeRef.current) clearTimeout(savedFadeRef.current);
+      savedFadeRef.current = setTimeout(() => setStatusMsg(null), 2200);
     } catch (err) {
-      setErrorMsg(String(err));
+      const message = String(err);
+      setErrorMsg(message);
+      pushToast({ kind: "error", message });
     }
   };
 
   return (
-    <form className="page-view" onSubmit={(e) => void handleSave(e)}>
-      <div className="page-header">
-        <h1>Settings</h1>
-        <button type="submit" className="btn btn-primary" disabled={saving}>
-          {saving ? "Saving..." : "Save Settings"}
-        </button>
-      </div>
-
-      {errorMsg && <div className="detail-error">{errorMsg}</div>}
-      {statusMsg && (
-        <div style={{ color: "var(--status-ok)", fontSize: 12 }}>{statusMsg}</div>
-      )}
-
-      <section className="settings-section">
-        <h2>General and Network</h2>
-
-        <div className="form-field">
-          <label htmlFor="set-default-dir">Default download folder</label>
-          <div className="input-with-btn">
-            <input
-              id="set-default-dir"
-              type="text"
-              value={draft.default_download_dir}
-              onChange={(e) => updateField("default_download_dir", e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn"
-              onClick={() => void browseDefaultDir()}
-            >
-              <FolderOpen size={13} aria-hidden="true" />
-              Browse
-            </button>
+    <div className="page-view settings-page">
+      <div className="settings-shell">
+        <div className="page-header">
+          <div>
+            <h1>Settings</h1>
+            <p className="settings-subtitle">Changes apply immediately</p>
           </div>
+          <span
+            className={`settings-save-state ${errorMsg ? "err" : statusMsg ? "ok" : ""}`}
+            aria-live="polite"
+          >
+            {saving ? "Saving..." : statusMsg ?? ""}
+          </span>
         </div>
 
-        <div className="form-row">
-          <div className="form-field">
-            <label htmlFor="set-conns">Connections per download (1 to 32)</label>
-            <input
-              id="set-conns"
-              type="number"
-              min={1}
-              max={32}
-              value={draft.default_max_connections}
-              onChange={(e) =>
-                updateField("default_max_connections", Number(e.target.value))
-              }
-            />
-          </div>
+        {errorMsg && <div className="detail-error">{errorMsg}</div>}
+
+        <section className="settings-section">
+          <h2>General and network</h2>
 
           <div className="form-field">
-            <label htmlFor="set-speed">Global speed limit (KiB/s, 0 = unlimited)</label>
-            <input
-              id="set-speed"
-              type="number"
-              min={0}
-              value={speedKib}
-              onChange={(e) => setSpeedKib(Number(e.target.value))}
-            />
-          </div>
-        </div>
-
-        <div className="form-row">
-          <div className="form-field">
-            <label htmlFor="set-theme">Theme</label>
-            <select
-              id="set-theme"
-              value={draft.theme}
-              onChange={(e) => updateField("theme", e.target.value as ThemeMode)}
-            >
-              <option value="dark">Dark</option>
-              <option value="light">Light</option>
-              <option value="system">Follow system</option>
-            </select>
-          </div>
-
-          <div className="form-field">
-            <label htmlFor="set-lang">Language</label>
-            <input id="set-lang" type="text" value="English" readOnly disabled />
-          </div>
-        </div>
-      </section>
-
-      <section className="settings-section">
-        <h2>Behavior and Tray</h2>
-
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={draft.auto_resume_on_startup}
-            onChange={(e) =>
-              updateField("auto_resume_on_startup", e.target.checked)
-            }
-          />
-          <span>Auto-resume active downloads on startup</span>
-        </label>
-
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={Boolean(draft.auto_unpack)}
-            onChange={(e) => {
-              const next = e.target.checked;
-              updateField("auto_unpack", next);
-              if (!next) {
-                updateField("delete_archive_after_unpack", false);
-              }
-            }}
-          />
-          <span>Auto-unpack completed archives (.zip, .tar.*, .7z, .rar) into a subfolder</span>
-        </label>
-
-        <label className="checkbox-row" style={{ paddingLeft: 22 }}>
-          <input
-            type="checkbox"
-            disabled={!draft.auto_unpack}
-            checked={Boolean(draft.delete_archive_after_unpack)}
-            onChange={(e) =>
-              updateField("delete_archive_after_unpack", e.target.checked)
-            }
-          />
-          <span>Delete original archive file after successful extraction</span>
-        </label>
-
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={draft.start_minimized_to_tray}
-            onChange={(e) =>
-              updateField("start_minimized_to_tray", e.target.checked)
-            }
-          />
-          <span>Start minimized to system tray</span>
-        </label>
-
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={draft.close_to_tray}
-            onChange={(e) => updateField("close_to_tray", e.target.checked)}
-          />
-          <span>Close window to system tray instead of quitting</span>
-        </label>
-
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={draft.notifications_enabled}
-            onChange={(e) =>
-              updateField("notifications_enabled", e.target.checked)
-            }
-          />
-          <span>Show desktop notifications on completion and failure</span>
-        </label>
-
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={draft.clipboard_watcher}
-            onChange={(e) => updateField("clipboard_watcher", e.target.checked)}
-          />
-          <span>Watch clipboard for URLs and open Add Download automatically</span>
-        </label>
-
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={draft.keep_cookies_for_resume}
-            onChange={(e) =>
-              updateField("keep_cookies_for_resume", e.target.checked)
-            }
-          />
-          <span>Keep browser cookies in database for resume across restarts</span>
-        </label>
-
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={draft.allow_power_actions}
-            onChange={(e) => updateField("allow_power_actions", e.target.checked)}
-          />
-          <span>Allow queue suspend and power-off post-completion actions</span>
-        </label>
-      </section>
-
-      <section className="settings-section">
-        <h2>Category Folders</h2>
-        {ALL_CATEGORIES.map((cat) => (
-          <div className="form-field" key={cat}>
-            <label htmlFor={`cat-dir-${cat}`}>{CATEGORY_LABELS[cat]}</label>
+            <label htmlFor="set-default-dir">Default download folder</label>
             <div className="input-with-btn">
               <input
-                id={`cat-dir-${cat}`}
+                id="set-default-dir"
                 type="text"
-                value={draft.category_dirs[cat] ?? ""}
-                onChange={(e) => updateCategoryDir(cat, e.target.value)}
+                value={draft.default_download_dir}
+                onChange={(e) =>
+                  updateField("default_download_dir", e.target.value, false)
+                }
+                onBlur={flushPending}
               />
               <button
                 type="button"
                 className="btn"
-                onClick={() => void browseCategoryDir(cat)}
+                onClick={() => void browseDefaultDir()}
               >
                 <FolderOpen size={13} aria-hidden="true" />
                 Browse
               </button>
             </div>
           </div>
-        ))}
-      </section>
 
-      <section className="settings-section">
-        <h2>Learned Host Connection Limits</h2>
-        <div
-          style={{
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-          }}
-        >
-          <span style={{ color: "var(--text-secondary)", fontSize: 12.5 }}>
-            {hostLimits.length === 0
-              ? "No per-host limits recorded."
-              : `${hostLimits.length} host limit${hostLimits.length === 1 ? "" : "s"} recorded.`}
-          </span>
+          <div className="form-row">
+            <div className="form-field">
+              <label htmlFor="set-conns">Connections per download (1 to 32)</label>
+              <input
+                id="set-conns"
+                type="number"
+                min={1}
+                max={32}
+                value={draft.default_max_connections}
+                onChange={(e) =>
+                  updateField(
+                    "default_max_connections",
+                    Number(e.target.value),
+                    false,
+                  )
+                }
+                onBlur={flushPending}
+              />
+            </div>
+
+            <div className="form-field">
+              <SpeedLimitField
+                id="set-speed"
+                label="Global speed limit"
+                unitAriaLabel="Speed unit for global limit"
+                bytesPerSec={globalSpeedBps}
+                unit={speedInput.unit}
+                value={speedInput.value}
+                minBps={0}
+                presets={CAP_SPEED_PRESETS}
+                onValueChange={(nextValue, nextBps) => {
+                  setSpeedInput((prev) => ({ ...prev, value: nextValue }));
+                  setGlobalSpeedBps(nextBps);
+                  latestRef.current.globalSpeedBps = nextBps;
+                  schedulePersist(draft, nextBps, yieldSpeedBps, yieldProcessesText);
+                }}
+                onUnitChange={(nextUnit, nextValue) => {
+                  const nextBps = speedInputToBps(nextValue, nextUnit, 0);
+                  setSpeedInput({ value: nextValue, unit: nextUnit });
+                  setGlobalSpeedBps(nextBps);
+                  latestRef.current.globalSpeedBps = nextBps;
+                  void persistNow(draft, nextBps, yieldSpeedBps, yieldProcessesText);
+                }}
+                onPresetSelect={(nextValue, nextUnit, nextBps) => {
+                  setSpeedInput({ value: nextValue, unit: nextUnit });
+                  setGlobalSpeedBps(nextBps);
+                  latestRef.current.globalSpeedBps = nextBps;
+                  void persistNow(draft, nextBps, yieldSpeedBps, yieldProcessesText);
+                }}
+                onBlur={flushPending}
+              />
+            </div>
+          </div>
+
+          <div className="form-row">
+            <div className="form-field">
+              <label htmlFor="set-theme">Theme</label>
+              <select
+                id="set-theme"
+                value={draft.theme}
+                onChange={(e) =>
+                  updateField("theme", e.target.value as ThemeMode, true)
+                }
+              >
+                <option value="dark">Dark</option>
+                <option value="light">Light</option>
+                <option value="system">Follow system</option>
+              </select>
+            </div>
+
+            <div className="form-field">
+              <label htmlFor="set-lang">Language</label>
+              <input id="set-lang" type="text" value="English" readOnly disabled />
+            </div>
+          </div>
+        </section>
+
+        <section className="settings-section">
+          <h2>Behavior and tray</h2>
+
+          <div className="settings-subgroup">
+            <h3 className="settings-subgroup-title">Startup and window</h3>
+            <ToggleSwitch
+              id="set-auto-resume"
+              label="Auto-resume active downloads on startup"
+              checked={draft.auto_resume_on_startup}
+              onChange={(checked) =>
+                updateField("auto_resume_on_startup", checked, true)
+              }
+            />
+            <ToggleSwitch
+              id="set-start-minimized"
+              label="Start minimized to system tray"
+              checked={draft.start_minimized_to_tray}
+              onChange={(checked) =>
+                updateField("start_minimized_to_tray", checked, true)
+              }
+            />
+            <ToggleSwitch
+              id="set-close-to-tray"
+              label="Close window to system tray instead of quitting"
+              checked={draft.close_to_tray}
+              onChange={(checked) => updateField("close_to_tray", checked, true)}
+            />
+          </div>
+
+          <div className="settings-subgroup">
+            <h3 className="settings-subgroup-title">Automation and notifications</h3>
+            <ToggleSwitch
+              id="set-notifications"
+              label="Show desktop notifications on completion and failure"
+              checked={draft.notifications_enabled}
+              onChange={(checked) =>
+                updateField("notifications_enabled", checked, true)
+              }
+            />
+            <ToggleSwitch
+              id="set-clipboard-watcher"
+              label="Watch clipboard for URLs and open Add Download automatically"
+              checked={draft.clipboard_watcher}
+              onChange={(checked) => updateField("clipboard_watcher", checked, true)}
+            />
+            <ToggleSwitch
+              id="set-auto-unpack"
+              label="Auto-unpack completed archives (.zip, .tar.*, .7z, .rar) into a subfolder"
+              checked={Boolean(draft.auto_unpack)}
+              onChange={(next) => {
+                const nextDraft: AppSettings = {
+                  ...draft,
+                  auto_unpack: next,
+                  delete_archive_after_unpack: next
+                    ? draft.delete_archive_after_unpack
+                    : false,
+                };
+                setDraft(nextDraft);
+                latestRef.current.draft = nextDraft;
+                void persistNow(
+                  nextDraft,
+                  globalSpeedBps,
+                  yieldSpeedBps,
+                  yieldProcessesText,
+                );
+              }}
+            />
+            <ToggleSwitch
+              id="set-delete-archive"
+              label="Delete original archive file after successful extraction"
+              checked={Boolean(draft.delete_archive_after_unpack)}
+              disabled={!draft.auto_unpack}
+              indented
+              onChange={(checked) =>
+                updateField("delete_archive_after_unpack", checked, true)
+              }
+            />
+          </div>
+
+          <div className="settings-subgroup">
+            <h3 className="settings-subgroup-title">Privacy and power</h3>
+            <ToggleSwitch
+              id="set-keep-cookies"
+              label="Keep browser cookies in database for resume across restarts"
+              checked={draft.keep_cookies_for_resume}
+              onChange={(checked) =>
+                updateField("keep_cookies_for_resume", checked, true)
+              }
+            />
+            <ToggleSwitch
+              id="set-allow-power"
+              label="Allow queue suspend and power-off post-completion actions"
+              checked={draft.allow_power_actions}
+              onChange={(checked) => updateField("allow_power_actions", checked, true)}
+            />
+          </div>
+        </section>
+
+        <section className="settings-section">
+          <h2>Gaming and call bandwidth yield</h2>
+
+          <ToggleSwitch
+            id="set-bandwidth-yield"
+            label="Automatically lower the global speed cap while a game or voice call is active"
+            checked={Boolean(draft.bandwidth_yield_enabled)}
+            onChange={(checked) =>
+              updateField("bandwidth_yield_enabled", checked, true)
+            }
+          />
+
+          <div className="form-row">
+            <div className="form-field">
+              <SpeedLimitField
+                id="set-yield-cap"
+                label="Yield speed cap"
+                unitAriaLabel="Speed unit for yield cap"
+                bytesPerSec={yieldSpeedBps}
+                unit={yieldInput.unit}
+                value={yieldInput.value}
+                minBps={MIN_YIELD_BPS}
+                disabled={!draft.bandwidth_yield_enabled}
+                presets={YIELD_SPEED_PRESETS}
+                onValueChange={(nextValue, nextBps) => {
+                  setYieldInput((prev) => ({ ...prev, value: nextValue }));
+                  setYieldSpeedBps(nextBps);
+                  latestRef.current.yieldSpeedBps = nextBps;
+                  schedulePersist(draft, globalSpeedBps, nextBps, yieldProcessesText);
+                }}
+                onUnitChange={(nextUnit, nextValue) => {
+                  const nextBps = speedInputToBps(nextValue, nextUnit, MIN_YIELD_BPS);
+                  setYieldInput({ value: nextValue, unit: nextUnit });
+                  setYieldSpeedBps(nextBps);
+                  latestRef.current.yieldSpeedBps = nextBps;
+                  void persistNow(draft, globalSpeedBps, nextBps, yieldProcessesText);
+                }}
+                onPresetSelect={(nextValue, nextUnit, nextBps) => {
+                  setYieldInput({ value: nextValue, unit: nextUnit });
+                  setYieldSpeedBps(nextBps);
+                  latestRef.current.yieldSpeedBps = nextBps;
+                  void persistNow(draft, globalSpeedBps, nextBps, yieldProcessesText);
+                }}
+                onBlur={flushPending}
+              />
+            </div>
+
+            <div className="form-field">
+              <label htmlFor="set-yield-procs">
+                Extra process names (comma-separated, optional)
+              </label>
+              <input
+                id="set-yield-procs"
+                type="text"
+                placeholder="obs, blender"
+                disabled={!draft.bandwidth_yield_enabled}
+                value={yieldProcessesText}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setYieldProcessesText(next);
+                  latestRef.current.yieldProcessesText = next;
+                  schedulePersist(draft, globalSpeedBps, yieldSpeedBps, next);
+                }}
+                onBlur={flushPending}
+              />
+            </div>
+          </div>
+
+          <div className="settings-hint">
+            {bandwidthYield?.active
+              ? `Currently yielding to ${formatSpeed(bandwidthYield.effective_limit_bps)} (${bandwidthYield.trigger?.process_name ?? "active process"}). Your saved speed cap will restore automatically.`
+              : "Your saved global speed cap is never overwritten and restores automatically when the session ends."}
+          </div>
+        </section>
+
+        <section className="settings-section">
+          <h2>External media downloader (yt-dlp)</h2>
+
+          <div className="settings-inline-status">
+            <span className="settings-hint">
+              {ytdlpStatus?.available
+                ? `Detected ${ytdlpStatus.version ? `(${ytdlpStatus.version})` : ""} at ${ytdlpStatus.resolved_path ?? "PATH"}`
+                : "yt-dlp not detected. Install yt-dlp on your system PATH or choose a binary path below."}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              disabled={checkingYtdlp}
+              onClick={() => void handleCheckYtdlp()}
+            >
+              <RefreshCw size={12} aria-hidden="true" />
+              {checkingYtdlp ? "Checking..." : "Check"}
+            </button>
+          </div>
+
+          <div className="form-field">
+            <label htmlFor="set-ytdlp-path">
+              Custom yt-dlp binary path (leave empty to auto-detect on PATH)
+            </label>
+            <div className="input-with-btn">
+              <input
+                id="set-ytdlp-path"
+                type="text"
+                placeholder="/usr/bin/yt-dlp"
+                value={draft.ytdlp_path ?? ""}
+                onChange={(e) =>
+                  updateField("ytdlp_path", e.target.value, false, true)
+                }
+                onBlur={flushPending}
+              />
+              <button
+                type="button"
+                className="btn"
+                onClick={() => void browseYtdlpBinary()}
+              >
+                <FolderOpen size={13} aria-hidden="true" />
+                Browse
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section className="settings-section">
           <button
             type="button"
-            className="btn btn-danger"
-            onClick={() => void handleClearLimits()}
+            className="collapsible-section-toggle"
+            aria-expanded={categoriesOpen}
+            onClick={() => setCategoriesOpen((open) => !open)}
           >
-            <Trash2 size={13} aria-hidden="true" />
-            Clear learned host limits
+            <span className="add-advanced-left">
+              <ChevronRight
+                size={14}
+                aria-hidden="true"
+                className={
+                  categoriesOpen
+                    ? "collapsible-section-chevron open"
+                    : "collapsible-section-chevron"
+                }
+              />
+              <span>Category folders</span>
+            </span>
+            {!categoriesOpen && (
+              <span className="collapsible-section-hint">
+                {ALL_CATEGORIES.length} categories
+              </span>
+            )}
           </button>
-        </div>
-        {hostLimits.length > 0 && (
-          <table className="probe-table">
-            <thead>
-              <tr>
-                <th>Host</th>
-                <th>Max connections</th>
-              </tr>
-            </thead>
-            <tbody>
-              {hostLimits.map((item) => (
-                <tr key={item.host}>
-                  <td className="td-mono">{item.host}</td>
-                  <td className="td-mono">{item.max_connections}</td>
-                </tr>
+
+          {categoriesOpen && (
+            <div className="collapsible-section-body">
+              {ALL_CATEGORIES.map((cat) => (
+                <div className="form-field" key={cat}>
+                  <label htmlFor={`cat-dir-${cat}`}>{CATEGORY_LABELS[cat]}</label>
+                  <div className="input-with-btn">
+                    <input
+                      id={`cat-dir-${cat}`}
+                      type="text"
+                      value={draft.category_dirs[cat] ?? ""}
+                      onChange={(e) => updateCategoryDir(cat, e.target.value, false)}
+                      onBlur={flushPending}
+                    />
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void browseCategoryDir(cat)}
+                    >
+                      <FolderOpen size={13} aria-hidden="true" />
+                      Browse
+                    </button>
+                  </div>
+                </div>
               ))}
-            </tbody>
-          </table>
-        )}
-      </section>
-    </form>
+            </div>
+          )}
+        </section>
+
+        <section className="settings-section">
+          <h2>Learned host connection limits</h2>
+          <div className="settings-inline-status">
+            <span className="settings-hint">
+              {hostLimits.length === 0
+                ? "No per-host limits recorded."
+                : `${hostLimits.length} host limit${hostLimits.length === 1 ? "" : "s"} recorded.`}
+            </span>
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => void handleClearLimits()}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+              Clear learned host limits
+            </button>
+          </div>
+          {hostLimits.length > 0 && (
+            <table className="probe-table">
+              <thead>
+                <tr>
+                  <th>Host</th>
+                  <th>Max connections</th>
+                </tr>
+              </thead>
+              <tbody>
+                {hostLimits.map((item) => (
+                  <tr key={item.host}>
+                    <td className="td-mono">{item.host}</td>
+                    <td className="td-mono">{item.max_connections}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </section>
+      </div>
+    </div>
   );
 }

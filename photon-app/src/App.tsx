@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { X } from "lucide-react";
 import { api, isTauriRuntime } from "./api/tauri";
 import { AddDownloadDialog } from "./components/AddDownloadDialog";
 import { DetailPanel } from "./components/DetailPanel";
@@ -8,14 +7,37 @@ import { DownloadsTable } from "./components/DownloadsTable";
 import { QueueManager } from "./components/QueueManager";
 import { SettingsView } from "./components/SettingsView";
 import { Sidebar } from "./components/Sidebar";
+import { ToastStack } from "./components/ToastStack";
 import { Toolbar } from "./components/Toolbar";
 import { useAppStore } from "./store/useAppStore";
 import { parseUrlLines } from "./utils/format";
 
+function isEditableTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false;
+  const tag = target.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+    return true;
+  }
+  return (
+    target.isContentEditable ||
+    target.closest('[contenteditable="true"]') !== null
+  );
+}
+
+function isInteractiveTarget(target: EventTarget | null): boolean {
+  if (isEditableTarget(target)) return true;
+  if (!(target instanceof Element)) return false;
+  return (
+    target.closest(
+      'button, a, [role="button"], [role="menuitem"], [role="switch"], [role="option"], summary',
+    ) !== null
+  );
+}
+
 export function App() {
   const activeView = useAppStore((s) => s.activeView);
+  const setActiveView = useAppStore((s) => s.setActiveView);
   const settings = useAppStore((s) => s.settings);
-  const errorBanner = useAppStore((s) => s.errorBanner);
   const setErrorBanner = useAppStore((s) => s.setErrorBanner);
   const refreshAll = useAppStore((s) => s.refreshAll);
   const applyEventBatch = useAppStore((s) => s.applyEventBatch);
@@ -27,16 +49,173 @@ export function App() {
   const closeSidebar = useAppStore((s) => s.closeSidebar);
 
   const [draggingOver, setDraggingOver] = useState(false);
+  const [displayedView, setDisplayedView] = useState(activeView);
+  const [transitionPhase, setTransitionPhase] = useState<
+    "idle" | "covering" | "revealing"
+  >("idle");
 
   useEffect(() => {
+    if (activeView === displayedView) return;
+    const reduced =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (reduced) {
+      setDisplayedView(activeView);
+      setTransitionPhase("idle");
+      return;
+    }
+
+    setTransitionPhase("covering");
+    let revealTimer: ReturnType<typeof setTimeout> | null = null;
+    const coverTimer = setTimeout(() => {
+      setDisplayedView(activeView);
+      setTransitionPhase("revealing");
+      revealTimer = setTimeout(() => {
+        setTransitionPhase("idle");
+      }, 240);
+    }, 170);
+
+    return () => {
+      clearTimeout(coverTimer);
+      if (revealTimer) clearTimeout(revealTimer);
+    };
+  }, [activeView, displayedView]);
+
+  useEffect(() => {
+    const focusAndSelectSearch = () => {
+      const input = document.getElementById(
+        "downloads-search-input",
+      ) as HTMLInputElement | null;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    };
+
+    const focusSearchInput = () => {
+      if (sidebarOpen) {
+        closeSidebar();
+      }
+      if (activeView !== "downloads") {
+        setActiveView("downloads");
+        window.requestAnimationFrame(() => {
+          focusAndSelectSearch();
+        });
+      } else {
+        focusAndSelectSearch();
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      const inInput = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
-      if (e.key === "[" && !inInput && !addDialogOpen && activeView === "downloads") {
+      const keyLower = e.key.toLowerCase();
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        keyLower === "n"
+      ) {
+        e.preventDefault();
+        if (!addDialogOpen) {
+          openAddDialog("");
+        }
+        return;
+      }
+
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        keyLower === "f" &&
+        !addDialogOpen
+      ) {
+        e.preventDefault();
+        focusSearchInput();
+        return;
+      }
+
+      if (
+        e.key === "/" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isEditableTarget(e.target) &&
+        !addDialogOpen &&
+        activeView === "downloads"
+      ) {
+        e.preventDefault();
+        focusSearchInput();
+        return;
+      }
+
+      if (
+        e.key === " " &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !addDialogOpen &&
+        !sidebarOpen &&
+        activeView === "downloads" &&
+        !isInteractiveTarget(e.target)
+      ) {
+        const { selectedIds, downloads } = useAppStore.getState();
+        if (selectedIds.length === 0) return;
+
+        e.preventDefault();
+        const selectedRecords = downloads.filter((d) =>
+          selectedIds.includes(d.id),
+        );
+        const pausable = selectedRecords.filter(
+          (d) =>
+            d.status === "downloading" ||
+            d.status === "probing" ||
+            d.status === "queued",
+        );
+        const resumable = selectedRecords.filter(
+          (d) =>
+            d.status === "paused" ||
+            d.status === "failed" ||
+            d.status === "auth_required",
+        );
+
+        const targets = pausable.length > 0 ? pausable : resumable;
+        if (targets.length === 0) return;
+
+        void (async () => {
+          const errors: string[] = [];
+          for (const dl of targets) {
+            try {
+              if (pausable.length > 0) {
+                await api.pauseDownload(dl.id);
+              } else {
+                await api.resumeDownload(dl.id);
+              }
+            } catch (err) {
+              errors.push(String(err));
+            }
+          }
+          if (errors.length > 0) {
+            setErrorBanner(errors[0] ?? "Action failed");
+          }
+        })();
+        return;
+      }
+
+      if (
+        e.key === "[" &&
+        !e.ctrlKey &&
+        !e.metaKey &&
+        !e.altKey &&
+        !isEditableTarget(e.target) &&
+        !addDialogOpen &&
+        activeView === "downloads"
+      ) {
         e.preventDefault();
         toggleSidebar();
         return;
       }
+
       if (e.key === "Escape" && !addDialogOpen) {
         if (sidebarOpen) {
           closeSidebar();
@@ -45,9 +224,20 @@ export function App() {
         }
       }
     };
+
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [addDialogOpen, activeView, sidebarOpen, toggleSidebar, closeSidebar, clearSelection]);
+  }, [
+    addDialogOpen,
+    activeView,
+    sidebarOpen,
+    setActiveView,
+    toggleSidebar,
+    closeSidebar,
+    clearSelection,
+    openAddDialog,
+    setErrorBanner,
+  ]);
 
   useEffect(() => {
     const theme = settings?.theme ?? "system";
@@ -172,35 +362,33 @@ export function App() {
     >
       <Toolbar />
 
-      {errorBanner && (
-        <div className="error-banner" role="alert">
-          <span>{errorBanner}</span>
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => setErrorBanner(null)}
-            aria-label="Dismiss error"
-          >
-            <X size={13} aria-hidden="true" />
-          </button>
-        </div>
-      )}
-
       <div className="app-body">
         <Sidebar />
         <main className="workspace workspace-column">
-          {activeView === "downloads" && (
-            <>
-              <DownloadsTable />
-              <DetailPanel />
-            </>
-          )}
-          {activeView === "queues" && <QueueManager />}
-          {activeView === "settings" && <SettingsView />}
+          <div
+            className={`panel-stage ${
+              transitionPhase === "covering"
+                ? "panel-covering"
+                : transitionPhase === "revealing"
+                  ? "panel-revealing"
+                  : ""
+            }`}
+          >
+            {displayedView === "downloads" && (
+              <>
+                <DownloadsTable />
+                <DetailPanel />
+              </>
+            )}
+            {displayedView === "queues" && <QueueManager />}
+            {displayedView === "settings" && <SettingsView />}
+          </div>
         </main>
       </div>
 
       <AddDownloadDialog />
+
+      <ToastStack />
 
       {draggingOver && (
         <div className="drop-overlay">

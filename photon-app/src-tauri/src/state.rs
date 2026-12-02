@@ -5,9 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use photon_core::{Category, IpcServerHandle, Manager, Settings};
+use photon_core::{
+    Category, DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS, IpcServerHandle, Manager, Settings,
+};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+
+const fn default_yield_limit_bps() -> u64 {
+    DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS
+}
 
 /// UI color theme preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,6 +149,18 @@ pub struct AppSettings {
     /// Delete the original archive after successful auto-unpack (off by default).
     #[serde(default)]
     pub delete_archive_after_unpack: bool,
+    /// Automatically drop the global speed cap while a game or voice call is active.
+    #[serde(default)]
+    pub bandwidth_yield_enabled: bool,
+    /// Ephemeral global speed cap (bytes/sec) applied while bandwidth yield is active.
+    #[serde(default = "default_yield_limit_bps")]
+    pub bandwidth_yield_limit_bps: u64,
+    /// Optional custom process names that also trigger bandwidth yield.
+    #[serde(default)]
+    pub bandwidth_yield_processes: Vec<String>,
+    /// Optional explicit path to an external `yt-dlp` binary (`None` = auto-detect on `PATH`).
+    #[serde(default)]
+    pub ytdlp_path: Option<String>,
     /// Per-category destination folders keyed by category string (`video`, `audio`, ...).
     pub category_dirs: BTreeMap<Category, String>,
     /// Start minimized to the system tray.
@@ -177,6 +195,10 @@ impl AppSettings {
             allow_power_actions: core.allow_power_actions,
             auto_unpack: core.auto_unpack,
             delete_archive_after_unpack: core.delete_archive_after_unpack,
+            bandwidth_yield_enabled: core.bandwidth_yield_enabled,
+            bandwidth_yield_limit_bps: core.bandwidth_yield_limit_bps,
+            bandwidth_yield_processes: core.bandwidth_yield_processes.clone(),
+            ytdlp_path: core.ytdlp_path.clone(),
             category_dirs,
             start_minimized_to_tray: ui.start_minimized_to_tray,
             close_to_tray: ui.close_to_tray,
@@ -217,6 +239,10 @@ impl AppSettings {
             allow_power_actions: self.allow_power_actions,
             auto_unpack: self.auto_unpack,
             delete_archive_after_unpack: self.delete_archive_after_unpack,
+            bandwidth_yield_enabled: self.bandwidth_yield_enabled,
+            bandwidth_yield_limit_bps: self.bandwidth_yield_limit_bps,
+            bandwidth_yield_processes: self.bandwidth_yield_processes,
+            ytdlp_path: self.ytdlp_path,
             category_dirs,
         };
         let ui = UiSettings {

@@ -1,6 +1,6 @@
 # Maintainer: Meghmalhar Bhowmick <https://github.com/imalharr>
 pkgname=photon-dm
-pkgver=0.2.1
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Multi-connection HTTP(S) download manager for Linux"
 arch=('x86_64')

@@ -12,11 +12,11 @@ use reqwest::header::{CONTENT_RANGE, ETAG, IF_RANGE, LAST_MODIFIED, RANGE, RETRY
 use reqwest::{Client, Response, StatusCode};
 use tokio::sync::watch;
 use tracing::{debug, warn};
-use url::Url;
 
 use crate::coordinator::{DynamicSegment, SegmentCoordinator};
 use crate::error::DownloadError;
 use crate::limiter::CompositeLimiter;
+use crate::mirrors::MirrorPool;
 use crate::probe::parse_content_range;
 use crate::progress::{ProgressTracker, SegmentState};
 use crate::sidecar::CheckpointTracker;
@@ -67,11 +67,12 @@ pub(crate) enum SegmentRunOutcome {
 }
 
 /// Downloads a dynamic byte-range segment with strict `206` / `Content-Range` verification,
-/// atomic work-stealing bounds, token-bucket speed limiting, and adaptive host-limit retirement.
+/// atomic work-stealing bounds, token-bucket speed limiting, multi-mirror racing/failover,
+/// and adaptive host-limit retirement.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_dynamic_segment(
     client: Client,
-    url: Url,
+    mirrors: MirrorPool,
     seg: Arc<DynamicSegment>,
     total_size: u64,
     validators: ResumeValidators,
@@ -83,6 +84,7 @@ pub(crate) async fn run_dynamic_segment(
 ) -> Result<SegmentRunOutcome, DownloadError> {
     let mut current = seg.written_up_to();
     let mut retries_used: u32 = 0;
+    let mut last_failed_mirror: Option<usize> = None;
 
     if current >= seg.current_end_exclusive() {
         tracker.set_segment_state(seg.id, SegmentState::Completed);
@@ -121,17 +123,29 @@ pub(crate) async fn run_dynamic_segment(
             }
         }
 
+        let Some(lease) = mirrors.acquire_mirror(last_failed_mirror) else {
+            tracker.set_segment_state(seg.id, SegmentState::Failed);
+            return Err(DownloadError::Internal(
+                "all configured mirrors failed".to_owned(),
+            ));
+        };
+        let url = lease.url.clone();
+        let mirror_idx = lease.idx;
+        let enforce_validators = lease.is_primary || !mirrors.is_multi();
+        let attempt_start = Instant::now();
+
         let req_end = end_excl - 1;
         let range_header = format!("bytes={current}-{req_end}");
         debug!(
             segment = seg.id,
+            mirror = %url,
             range = %range_header,
             retries_used,
             "requesting segment range"
         );
 
         let mut req = client.get(url.clone()).header(RANGE, &range_header);
-        if let Some(if_range) = &validators.if_range {
+        if enforce_validators && let Some(if_range) = &validators.if_range {
             req = req.header(IF_RANGE, if_range);
         }
 
@@ -155,16 +169,24 @@ pub(crate) async fn run_dynamic_segment(
         let resp = match send_res {
             Ok(resp) => resp,
             Err(err) => {
-                if is_connection_limit_reqwest_error(&err)
+                let err_msg = err.to_string();
+                if mirrors.is_multi() && mirrors.record_failure(mirror_idx, false, &err_msg) {
+                    last_failed_mirror = Some(mirror_idx);
+                    drop(lease);
+                    continue;
+                }
+                if !mirrors.is_multi()
+                    && is_connection_limit_reqwest_error(&err)
                     && coordinator.try_retire_on_limit(seg.id, None, &tracker)
                 {
                     return Ok(SegmentRunOutcome::RetiredForLimit);
                 }
+                drop(lease);
                 handle_retry(
                     seg.id,
                     &mut retries_used,
                     None,
-                    err.to_string(),
+                    err_msg,
                     &tracker,
                     &mut ctrl_rx,
                 )
@@ -176,7 +198,16 @@ pub(crate) async fn run_dynamic_segment(
         let status = resp.status();
         if is_connection_limit_status(status) {
             let retry_after = parse_retry_after(&resp);
-            if coordinator.try_retire_on_limit(seg.id, retry_after, &tracker) {
+            if mirrors.is_multi()
+                && mirrors.record_failure(mirror_idx, false, &format!("HTTP {status}"))
+            {
+                last_failed_mirror = Some(mirror_idx);
+                drop(resp);
+                drop(lease);
+                continue;
+            }
+            if !mirrors.is_multi() && coordinator.try_retire_on_limit(seg.id, retry_after, &tracker)
+            {
                 drop(resp);
                 return Ok(SegmentRunOutcome::RetiredForLimit);
             }
@@ -186,6 +217,12 @@ pub(crate) async fn run_dynamic_segment(
             let retry_after = parse_retry_after(&resp);
             let msg = format!("HTTP {status}");
             drop(resp);
+            if mirrors.is_multi() && mirrors.record_failure(mirror_idx, false, &msg) {
+                last_failed_mirror = Some(mirror_idx);
+                drop(lease);
+                continue;
+            }
+            drop(lease);
             handle_retry(
                 seg.id,
                 &mut retries_used,
@@ -199,6 +236,14 @@ pub(crate) async fn run_dynamic_segment(
         }
 
         if status == StatusCode::OK {
+            if mirrors.is_multi()
+                && mirrors.record_failure(mirror_idx, true, "HTTP 200 instead of 206")
+            {
+                last_failed_mirror = Some(mirror_idx);
+                drop(resp);
+                drop(lease);
+                continue;
+            }
             tracker.set_segment_state(seg.id, SegmentState::Failed);
             if validators.is_resuming || validators.if_range.is_some() {
                 return Err(DownloadError::RemoteFileChanged {
@@ -212,6 +257,12 @@ pub(crate) async fn run_dynamic_segment(
         }
 
         if status == StatusCode::RANGE_NOT_SATISFIABLE && validators.is_resuming {
+            if mirrors.is_multi() && mirrors.record_failure(mirror_idx, true, "HTTP 416") {
+                last_failed_mirror = Some(mirror_idx);
+                drop(resp);
+                drop(lease);
+                continue;
+            }
             tracker.set_segment_state(seg.id, SegmentState::Failed);
             return Err(DownloadError::RemoteFileChanged {
                 reason: format!(
@@ -222,6 +273,13 @@ pub(crate) async fn run_dynamic_segment(
         }
 
         if status != StatusCode::PARTIAL_CONTENT {
+            let msg = format!("HTTP {status}");
+            if mirrors.is_multi() && mirrors.record_failure(mirror_idx, true, &msg) {
+                last_failed_mirror = Some(mirror_idx);
+                drop(resp);
+                drop(lease);
+                continue;
+            }
             tracker.set_segment_state(seg.id, SegmentState::Failed);
             return Err(DownloadError::HttpStatus {
                 status: status.as_u16(),
@@ -229,7 +287,7 @@ pub(crate) async fn run_dynamic_segment(
             });
         }
 
-        if let Err(err) = check_response_validators(&resp, &validators) {
+        if enforce_validators && let Err(err) = check_response_validators(&resp, &validators) {
             tracker.set_segment_state(seg.id, SegmentState::Failed);
             return Err(err);
         }
@@ -240,14 +298,21 @@ pub(crate) async fn run_dynamic_segment(
             current,
             req_end,
             Some(total_size),
-            validators.is_resuming,
+            validators.is_resuming && enforce_validators,
         ) {
+            if mirrors.is_multi() && mirrors.record_failure(mirror_idx, true, &err.to_string()) {
+                last_failed_mirror = Some(mirror_idx);
+                drop(resp);
+                drop(lease);
+                continue;
+            }
             tracker.set_segment_state(seg.id, SegmentState::Failed);
             return Err(err);
         }
 
         let mut stream = resp.bytes_stream();
         let mut stream_err: Option<(String, bool)> = None;
+        let mut attempt_bytes: u64 = 0;
 
         while current < seg.current_end_exclusive() {
             let next_chunk = tokio::select! {
@@ -275,6 +340,13 @@ pub(crate) async fn run_dynamic_segment(
                     let chunk_len = chunk.len() as u64;
                     let req_remaining = (req_end - current) + 1;
                     if chunk_len > req_remaining {
+                        if mirrors.is_multi()
+                            && mirrors.record_failure(mirror_idx, true, "unexpected extra bytes")
+                        {
+                            last_failed_mirror = Some(mirror_idx);
+                            stream_err = Some(("unexpected extra bytes".to_owned(), false));
+                            break;
+                        }
                         tracker.set_segment_state(seg.id, SegmentState::Failed);
                         return Err(DownloadError::UnexpectedByteCount {
                             segment_id: seg.id,
@@ -301,6 +373,7 @@ pub(crate) async fn run_dynamic_segment(
                         return Err(err);
                     }
                     current += allowed;
+                    attempt_bytes += allowed;
                     seg.commit_written(current);
                     tracker.record_bytes(seg.id, allowed);
 
@@ -318,6 +391,10 @@ pub(crate) async fn run_dynamic_segment(
                     break;
                 }
             }
+        }
+
+        if attempt_bytes > 0 {
+            mirrors.record_progress(mirror_idx, attempt_bytes, attempt_start.elapsed());
         }
 
         let current_end_excl = seg.current_end_exclusive();
@@ -345,10 +422,12 @@ pub(crate) async fn run_dynamic_segment(
                     });
                 }
             }
+            mirrors.record_success(mirror_idx);
             break;
         }
 
-        if let Some((_, true)) = &stream_err
+        if !mirrors.is_multi()
+            && let Some((_, true)) = &stream_err
             && coordinator.try_retire_on_limit(seg.id, None, &tracker)
         {
             return Ok(SegmentRunOutcome::RetiredForLimit);
@@ -361,6 +440,13 @@ pub(crate) async fn run_dynamic_segment(
                 current_end_excl.saturating_sub(seg.start)
             )
         });
+
+        if mirrors.is_multi() && mirrors.record_failure(mirror_idx, false, &reason) {
+            last_failed_mirror = Some(mirror_idx);
+            drop(lease);
+            continue;
+        }
+        drop(lease);
         handle_retry(
             seg.id,
             &mut retries_used,
@@ -381,12 +467,12 @@ pub(crate) async fn run_dynamic_segment(
     Ok(SegmentRunOutcome::Completed)
 }
 
-/// Downloads a file over a single HTTP connection, supporting unknown content length
-/// and servers without `Range` support.
+/// Downloads a file over a single HTTP connection, supporting unknown content length,
+/// servers without `Range` support, and automatic mirror failover.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_single(
     client: Client,
-    url: Url,
+    mirrors: MirrorPool,
     total_size: Option<u64>,
     accept_ranges: bool,
     initial_written_up_to: u64,
@@ -401,6 +487,7 @@ pub(crate) async fn run_single(
 
     let mut current: u64 = initial_written_up_to;
     let mut retries_used: u32 = 0;
+    let mut last_failed_mirror: Option<usize> = None;
 
     if let Some(total) = total_size
         && current >= total
@@ -421,6 +508,16 @@ pub(crate) async fn run_single(
             return Err(err);
         }
 
+        let Some(lease) = mirrors.acquire_mirror(last_failed_mirror) else {
+            tracker.set_segment_state(SEG_ID, SegmentState::Failed);
+            return Err(DownloadError::Internal(
+                "all configured mirrors failed".to_owned(),
+            ));
+        };
+        let url = lease.url.clone();
+        let mirror_idx = lease.idx;
+        let enforce_validators = lease.is_primary || !mirrors.is_multi();
+
         let resuming_with_range = current > 0 && accept_ranges;
         if current > 0 && !accept_ranges {
             current = 0;
@@ -436,7 +533,7 @@ pub(crate) async fn run_single(
                 _ => format!("bytes={current}-"),
             };
             req = req.header(RANGE, range_header);
-            if let Some(if_range) = &validators.if_range {
+            if enforce_validators && let Some(if_range) = &validators.if_range {
                 req = req.header(IF_RANGE, if_range);
             }
         }
@@ -455,15 +552,14 @@ pub(crate) async fn run_single(
         let resp = match send_res {
             Ok(resp) => resp,
             Err(err) => {
-                handle_retry(
-                    SEG_ID,
-                    &mut retries_used,
-                    None,
-                    err.to_string(),
-                    &tracker,
-                    &mut ctrl_rx,
-                )
-                .await?;
+                let msg = err.to_string();
+                if mirrors.is_multi() && mirrors.record_failure(mirror_idx, false, &msg) {
+                    last_failed_mirror = Some(mirror_idx);
+                    drop(lease);
+                    continue;
+                }
+                drop(lease);
+                handle_retry(SEG_ID, &mut retries_used, None, msg, &tracker, &mut ctrl_rx).await?;
                 continue;
             }
         };
@@ -472,6 +568,13 @@ pub(crate) async fn run_single(
         if is_retryable_status(status) {
             let retry_after = parse_retry_after(&resp);
             let msg = format!("HTTP {status}");
+            drop(resp);
+            if mirrors.is_multi() && mirrors.record_failure(mirror_idx, false, &msg) {
+                last_failed_mirror = Some(mirror_idx);
+                drop(lease);
+                continue;
+            }
+            drop(lease);
             handle_retry(
                 SEG_ID,
                 &mut retries_used,
@@ -486,6 +589,14 @@ pub(crate) async fn run_single(
 
         if resuming_with_range {
             if status == StatusCode::OK {
+                if mirrors.is_multi()
+                    && mirrors.record_failure(mirror_idx, true, "HTTP 200 on range resume")
+                {
+                    last_failed_mirror = Some(mirror_idx);
+                    drop(resp);
+                    drop(lease);
+                    continue;
+                }
                 tracker.set_segment_state(SEG_ID, SegmentState::Failed);
                 if validators.is_resuming || validators.if_range.is_some() {
                     return Err(DownloadError::RemoteFileChanged {
@@ -496,6 +607,12 @@ pub(crate) async fn run_single(
                 return Err(DownloadError::RangeNotHonored { segment_id: SEG_ID });
             }
             if status == StatusCode::RANGE_NOT_SATISFIABLE && validators.is_resuming {
+                if mirrors.is_multi() && mirrors.record_failure(mirror_idx, true, "HTTP 416") {
+                    last_failed_mirror = Some(mirror_idx);
+                    drop(resp);
+                    drop(lease);
+                    continue;
+                }
                 tracker.set_segment_state(SEG_ID, SegmentState::Failed);
                 return Err(DownloadError::RemoteFileChanged {
                     reason:
@@ -504,13 +621,20 @@ pub(crate) async fn run_single(
                 });
             }
             if status != StatusCode::PARTIAL_CONTENT {
+                let msg = format!("HTTP {status}");
+                if mirrors.is_multi() && mirrors.record_failure(mirror_idx, true, &msg) {
+                    last_failed_mirror = Some(mirror_idx);
+                    drop(resp);
+                    drop(lease);
+                    continue;
+                }
                 tracker.set_segment_state(SEG_ID, SegmentState::Failed);
                 return Err(DownloadError::HttpStatus {
                     status: status.as_u16(),
                     url: url.to_string(),
                 });
             }
-            if let Err(err) = check_response_validators(&resp, &validators) {
+            if enforce_validators && let Err(err) = check_response_validators(&resp, &validators) {
                 tracker.set_segment_state(SEG_ID, SegmentState::Failed);
                 return Err(err);
             }
@@ -521,15 +645,29 @@ pub(crate) async fn run_single(
                     current,
                     total - 1,
                     Some(total),
-                    validators.is_resuming,
+                    validators.is_resuming && enforce_validators,
                 ),
                 _ => validate_content_range_start(SEG_ID, &resp, current),
             };
             if let Err(err) = validation {
+                if mirrors.is_multi() && mirrors.record_failure(mirror_idx, true, &err.to_string())
+                {
+                    last_failed_mirror = Some(mirror_idx);
+                    drop(resp);
+                    drop(lease);
+                    continue;
+                }
                 tracker.set_segment_state(SEG_ID, SegmentState::Failed);
                 return Err(err);
             }
         } else if !status.is_success() {
+            let msg = format!("HTTP {status}");
+            if mirrors.is_multi() && mirrors.record_failure(mirror_idx, true, &msg) {
+                last_failed_mirror = Some(mirror_idx);
+                drop(resp);
+                drop(lease);
+                continue;
+            }
             tracker.set_segment_state(SEG_ID, SegmentState::Failed);
             return Err(DownloadError::HttpStatus {
                 status: status.as_u16(),
@@ -592,6 +730,12 @@ pub(crate) async fn run_single(
         }
 
         if let Some(err_msg) = stream_err {
+            if mirrors.is_multi() && mirrors.record_failure(mirror_idx, false, &err_msg) {
+                last_failed_mirror = Some(mirror_idx);
+                drop(lease);
+                continue;
+            }
+            drop(lease);
             handle_retry(
                 SEG_ID,
                 &mut retries_used,
@@ -608,10 +752,17 @@ pub(crate) async fn run_single(
             && current != expected
         {
             let msg = format!("premature EOF: wrote {current} of {expected} bytes");
+            if mirrors.is_multi() && mirrors.record_failure(mirror_idx, false, &msg) {
+                last_failed_mirror = Some(mirror_idx);
+                drop(lease);
+                continue;
+            }
+            drop(lease);
             handle_retry(SEG_ID, &mut retries_used, None, msg, &tracker, &mut ctrl_rx).await?;
             continue;
         }
 
+        mirrors.record_success(mirror_idx);
         break;
     }
 

@@ -231,6 +231,8 @@ mod tests {
                 priority: 0,
                 position: 0,
                 file_missing: false,
+                mirror_urls: Vec::new(),
+                ytdlp_format: None,
             },
         });
         batcher.push(CoreEvent::DownloadRemoved {

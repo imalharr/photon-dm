@@ -106,6 +106,9 @@ pub struct SidecarState {
     pub url: String,
     /// Final URL after following HTTP redirects.
     pub final_url: String,
+    /// Optional alternate mirror URLs configured for multi-mirror racing.
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
     /// Total file size in bytes, if known.
     pub total_size: Option<u64>,
     /// `ETag` validator reported by the server, if any.
@@ -170,6 +173,7 @@ impl SidecarState {
             version: SIDECAR_VERSION,
             url,
             final_url: probe.final_url.to_string(),
+            mirror_urls: Vec::new(),
             total_size,
             etag: probe.etag.clone(),
             last_modified: probe.last_modified.clone(),
@@ -686,6 +690,7 @@ mod tests {
             version: SIDECAR_VERSION,
             url: "https://example.com/archive.bin".to_owned(),
             final_url: "https://cdn.example.com/archive.bin".to_owned(),
+            mirror_urls: Vec::new(),
             total_size: Some(4000),
             etag: Some("\"abc123\"".to_owned()),
             last_modified: Some("Wed, 21 Oct 2015 07:28:00 GMT".to_owned()),

@@ -4,14 +4,17 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import type {
   AddDownloadInput,
   AppSettings,
+  BandwidthYieldStatus,
   CoreEventBatch,
   DiskSpaceInfo,
   DownloadRecord,
   HostLimitItem,
+  MediaProbeInfo,
   PostAction,
   ProbeUrlOutcome,
   QueueRecord,
   TorrentStreamInfo,
+  YtdlpStatus,
 } from "../types";
 
 export function isTauriRuntime(): boolean {
@@ -82,6 +85,20 @@ export const api = {
     invoke<DiskSpaceInfo>("check_disk_space", { path }),
   streamTorrentVideo: (id: string) =>
     invoke<TorrentStreamInfo>("stream_torrent_video", { id }),
+  getBandwidthYieldStatus: () =>
+    invoke<BandwidthYieldStatus>("get_bandwidth_yield_status"),
+  detectYtdlp: () => invoke<YtdlpStatus>("detect_ytdlp"),
+  probeMediaUrl: (url: string) => invoke<MediaProbeInfo>("probe_media_url", { url }),
+
+  pickExecutable: async (defaultPath?: string): Promise<string | null> => {
+    if (!isTauriRuntime()) return null;
+    const selected = await openDialog({
+      directory: false,
+      multiple: false,
+      defaultPath,
+    });
+    return typeof selected === "string" ? selected : null;
+  },
 
   pickDirectory: async (defaultPath?: string): Promise<string | null> => {
     if (!isTauriRuntime()) return null;

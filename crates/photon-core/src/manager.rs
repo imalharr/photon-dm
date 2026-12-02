@@ -13,6 +13,9 @@ use tokio::sync::{Notify, broadcast, watch};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::bandwidth_yield::{
+    ActivityDetector, BandwidthYieldStatus, SystemActivityDetector, YieldTrigger,
+};
 use crate::category::{Category, classify};
 use crate::checksum::{ChecksumResult, ExpectedChecksum, verify_file_checksum};
 use crate::db::{Database, unix_now_secs};
@@ -25,9 +28,11 @@ use crate::post_action::{PostActionExecutor, SystemPostActionExecutor};
 use crate::schedule::{Clock, QueueSchedule, SystemClock};
 use crate::torrent::{self, TorrentEngine, TorrentStreamInfo};
 use crate::unpack;
+use crate::ytdlp::{self, MediaProbeInfo, YtdlpStatus};
 
 const EVENT_CHANNEL_CAPACITY: usize = 512;
 const DEFAULT_SCHEDULE_TICK: Duration = Duration::from_secs(1);
+const BANDWIDTH_YIELD_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
 /// Configuration for creating a [`Manager`].
 #[derive(Debug, Clone)]
@@ -78,20 +83,21 @@ enum StopReason {
 enum TaskControl {
     Http(DownloadController),
     Torrent(Arc<Notify>),
+    Ytdlp(Arc<Notify>),
 }
 
 impl TaskControl {
     fn pause(&self) {
         match self {
             Self::Http(c) => c.pause(),
-            Self::Torrent(n) => n.notify_waiters(),
+            Self::Torrent(n) | Self::Ytdlp(n) => n.notify_waiters(),
         }
     }
 
     fn cancel(&self) {
         match self {
             Self::Http(c) => c.cancel(),
-            Self::Torrent(n) => n.notify_waiters(),
+            Self::Torrent(n) | Self::Ytdlp(n) => n.notify_waiters(),
         }
     }
 
@@ -116,6 +122,9 @@ struct ManagerRuntime {
     /// Optional per-download max connections overrides keyed by download ID.
     per_download_connections: HashMap<String, usize>,
     settings: Settings,
+    /// Ephemeral runtime state for Gaming / Call Bandwidth Yield (never mutates saved speed cap).
+    yield_active: bool,
+    yield_trigger: Option<YieldTrigger>,
 }
 
 impl ManagerRuntime {
@@ -124,6 +133,37 @@ impl ManagerRuntime {
             .values()
             .filter(|task| task.queue_id == queue_id)
             .count()
+    }
+
+    fn effective_global_speed_limit(&self) -> u64 {
+        let saved = self.settings.global_speed_limit;
+        if self.yield_active && self.settings.bandwidth_yield_enabled {
+            let yield_cap = self.settings.bandwidth_yield_limit_bps;
+            if yield_cap == 0 {
+                return saved;
+            }
+            if saved == 0 {
+                yield_cap
+            } else {
+                saved.min(yield_cap)
+            }
+        } else {
+            saved
+        }
+    }
+
+    fn bandwidth_yield_status(&self) -> BandwidthYieldStatus {
+        BandwidthYieldStatus {
+            active: self.yield_active && self.settings.bandwidth_yield_enabled,
+            enabled: self.settings.bandwidth_yield_enabled,
+            trigger: if self.yield_active && self.settings.bandwidth_yield_enabled {
+                self.yield_trigger.clone()
+            } else {
+                None
+            },
+            effective_limit_bps: self.effective_global_speed_limit(),
+            saved_limit_bps: self.settings.global_speed_limit,
+        }
     }
 }
 
@@ -139,6 +179,7 @@ struct ManagerInner {
     torrent_engine: Arc<TorrentEngine>,
     clock: Arc<dyn Clock>,
     post_actions: Arc<dyn PostActionExecutor>,
+    activity_detector: Arc<dyn ActivityDetector>,
     event_tx: broadcast::Sender<CoreEvent>,
     runtime: Mutex<ManagerRuntime>,
     wake_notify: Notify,
@@ -154,10 +195,11 @@ impl std::fmt::Debug for Manager {
 impl Manager {
     /// Opens SQLite, runs migrations and startup recovery, and starts the background queue scheduler.
     pub fn new(config: CoreConfig) -> Result<Self, CoreError> {
-        Self::with_dependencies(
+        Self::with_all_dependencies(
             config,
             Arc::new(SystemClock),
             Arc::new(SystemPostActionExecutor),
+            Arc::new(SystemActivityDetector),
         )
     }
 
@@ -166,6 +208,21 @@ impl Manager {
         config: CoreConfig,
         clock: Arc<dyn Clock>,
         post_actions: Arc<dyn PostActionExecutor>,
+    ) -> Result<Self, CoreError> {
+        Self::with_all_dependencies(
+            config,
+            clock,
+            post_actions,
+            Arc::new(SystemActivityDetector),
+        )
+    }
+
+    /// Creates a [`Manager`] with custom [`Clock`], [`PostActionExecutor`], and [`ActivityDetector`].
+    pub fn with_all_dependencies(
+        config: CoreConfig,
+        clock: Arc<dyn Clock>,
+        post_actions: Arc<dyn PostActionExecutor>,
+        activity_detector: Arc<dyn ActivityDetector>,
     ) -> Result<Self, CoreError> {
         let db = Database::open(&config.db_path)?;
         let default_settings = Settings::with_downloads_dir(&config.downloads_dir);
@@ -196,11 +253,12 @@ impl Manager {
             db,
             downloader,
             torrent_engine: Arc::new(TorrentEngine::new(
-                config.downloads_dir.clone(),
+                config.downloads_dir.join("Torrents"),
                 settings.global_speed_limit,
             )),
             clock,
             post_actions,
+            activity_detector,
             event_tx,
             runtime: Mutex::new(ManagerRuntime {
                 active: HashMap::new(),
@@ -208,6 +266,8 @@ impl Manager {
                 memory_cookies: HashMap::new(),
                 per_download_connections: HashMap::new(),
                 settings,
+                yield_active: false,
+                yield_trigger: None,
             }),
             wake_notify: Notify::new(),
             shutdown_tx,
@@ -315,22 +375,64 @@ impl Manager {
                 }
             });
 
+        // Validate and deduplicate optional alternate mirror URLs.
+        let mut clean_mirrors: Vec<String> = Vec::new();
+        for raw_mirror in &req.mirror_urls {
+            let trimmed = raw_mirror.trim();
+            if trimmed.is_empty() || trimmed == url_trimmed {
+                continue;
+            }
+            let parsed = url::Url::parse(trimmed).map_err(|err| {
+                CoreError::InvalidArgument(format!("invalid mirror URL '{trimmed}': {err}"))
+            })?;
+            if !matches!(parsed.scheme(), "http" | "https") {
+                return Err(CoreError::InvalidArgument(format!(
+                    "unsupported mirror URL scheme '{}'",
+                    parsed.scheme()
+                )));
+            }
+            let normalized = parsed.to_string();
+            if !clean_mirrors.contains(&normalized) {
+                clean_mirrors.push(normalized);
+            }
+        }
+
+        let ytdlp_format = req
+            .ytdlp_format
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         let category = req.category.unwrap_or_else(|| {
-            classify(
-                sanitized_filename.as_deref(),
-                Some(url_trimmed),
-                req.mime_type.as_deref(),
-            )
+            if let Some(ref fmt) = ytdlp_format {
+                let lc = fmt.to_ascii_lowercase();
+                if lc.contains("bestaudio") && !lc.contains("bestvideo") && !lc.contains('+') {
+                    Category::Audio
+                } else {
+                    Category::Video
+                }
+            } else {
+                classify(
+                    sanitized_filename.as_deref(),
+                    Some(url_trimmed),
+                    req.mime_type.as_deref(),
+                )
+            }
         });
 
         let (dir, keep_cookies) = {
             let rt = self.lock_runtime();
             let dir = req.dir.unwrap_or_else(|| {
-                rt.settings
-                    .category_dirs
-                    .get(&category)
-                    .cloned()
-                    .unwrap_or_else(|| PathBuf::from("."))
+                if is_torrent {
+                    self.inner.torrent_engine.default_dir().to_path_buf()
+                } else {
+                    rt.settings
+                        .category_dirs
+                        .get(&category)
+                        .cloned()
+                        .unwrap_or_else(|| PathBuf::from("."))
+                }
             });
             (dir, rt.settings.keep_cookies_for_resume)
         };
@@ -374,6 +476,8 @@ impl Manager {
             priority: req.priority,
             position,
             file_missing: false,
+            mirror_urls: clean_mirrors,
+            ytdlp_format,
         };
 
         self.inner.db.insert_download(&record)?;
@@ -662,20 +766,31 @@ impl Manager {
     ) -> Result<(), CoreError> {
         match target {
             SpeedLimitTarget::Global => {
-                self.inner.downloader.set_global_speed_limit(bytes_per_sec);
-                self.inner
-                    .torrent_engine
-                    .set_global_speed_limit(bytes_per_sec);
-                let updated = {
+                let (updated, effective, yield_status_changed) = {
                     let mut rt = self.lock_runtime();
+                    let prev_status = rt.bandwidth_yield_status();
                     rt.settings.global_speed_limit = bytes_per_sec;
-                    rt.settings.clone()
+                    let effective = rt.effective_global_speed_limit();
+                    let next_status = rt.bandwidth_yield_status();
+                    (
+                        rt.settings.clone(),
+                        effective,
+                        (prev_status != next_status).then_some(next_status),
+                    )
                 };
+                self.inner.downloader.set_global_speed_limit(effective);
+                self.inner.torrent_engine.set_global_speed_limit(effective);
                 self.inner.db.save_settings(&updated)?;
                 let _ = self
                     .inner
                     .event_tx
                     .send(CoreEvent::SettingsUpdated { settings: updated });
+                if let Some(status) = yield_status_changed {
+                    let _ = self
+                        .inner
+                        .event_tx
+                        .send(CoreEvent::BandwidthYieldChanged { status });
+                }
             }
             SpeedLimitTarget::Queue(queue_ref) => {
                 let queue = self.inner.db.update_queue(
@@ -944,21 +1059,111 @@ impl Manager {
         settings.default_max_connections = settings
             .default_max_connections
             .clamp(1, photon_engine::MAX_CONNECTIONS_LIMIT);
-        self.inner
-            .downloader
-            .set_global_speed_limit(settings.global_speed_limit);
-        self.inner
-            .torrent_engine
-            .set_global_speed_limit(settings.global_speed_limit);
+        settings.ytdlp_path = settings
+            .ytdlp_path
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        settings.bandwidth_yield_processes = settings
+            .bandwidth_yield_processes
+            .into_iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+
         self.inner.db.save_settings(&settings)?;
-        {
+        let (effective, yield_status_changed) = {
             let mut rt = self.lock_runtime();
+            let prev_status = rt.bandwidth_yield_status();
             rt.settings = settings.clone();
-        }
+            if !rt.settings.bandwidth_yield_enabled {
+                rt.yield_active = false;
+                rt.yield_trigger = None;
+            }
+            let effective = rt.effective_global_speed_limit();
+            let next_status = rt.bandwidth_yield_status();
+            (
+                effective,
+                (prev_status != next_status).then_some(next_status),
+            )
+        };
+        self.inner.downloader.set_global_speed_limit(effective);
+        self.inner.torrent_engine.set_global_speed_limit(effective);
         let _ = self.inner.event_tx.send(CoreEvent::SettingsUpdated {
             settings: settings.clone(),
         });
+        if let Some(status) = yield_status_changed {
+            let _ = self
+                .inner
+                .event_tx
+                .send(CoreEvent::BandwidthYieldChanged { status });
+        }
         Ok(settings)
+    }
+
+    /// Returns the current runtime status of Gaming / Call Bandwidth Yield.
+    #[must_use]
+    pub fn bandwidth_yield_status(&self) -> BandwidthYieldStatus {
+        self.lock_runtime().bandwidth_yield_status()
+    }
+
+    /// Re-evaluates foreground activity against the configured [`ActivityDetector`],
+    /// applies or restores the ephemeral global speed cap override, and broadcasts
+    /// [`CoreEvent::BandwidthYieldChanged`] whenever status changes.
+    pub fn evaluate_bandwidth_yield(&self) -> BandwidthYieldStatus {
+        let (enabled, custom_processes) = {
+            let rt = self.lock_runtime();
+            (
+                rt.settings.bandwidth_yield_enabled,
+                rt.settings.bandwidth_yield_processes.clone(),
+            )
+        };
+
+        let detected = if enabled {
+            self.inner.activity_detector.detect(&custom_processes)
+        } else {
+            None
+        };
+
+        let (status, effective, changed) = {
+            let mut rt = self.lock_runtime();
+            let prev = rt.bandwidth_yield_status();
+            let active_now = rt.settings.bandwidth_yield_enabled && detected.is_some();
+            rt.yield_active = active_now;
+            rt.yield_trigger = if active_now { detected } else { None };
+            let next = rt.bandwidth_yield_status();
+            let effective = rt.effective_global_speed_limit();
+            let changed = prev != next;
+            (next, effective, changed)
+        };
+
+        if changed {
+            self.inner.downloader.set_global_speed_limit(effective);
+            self.inner.torrent_engine.set_global_speed_limit(effective);
+            info!(
+                active = status.active,
+                effective_limit_bps = effective,
+                saved_limit_bps = status.saved_limit_bps,
+                trigger = ?status.trigger,
+                "bandwidth yield state updated"
+            );
+            let _ = self.inner.event_tx.send(CoreEvent::BandwidthYieldChanged {
+                status: status.clone(),
+            });
+        }
+
+        status
+    }
+
+    /// Detects whether an external `yt-dlp` binary is available (configured path or `PATH`).
+    pub async fn detect_ytdlp(&self) -> YtdlpStatus {
+        let configured = self.lock_runtime().settings.ytdlp_path.clone();
+        ytdlp::detect_ytdlp(configured.as_deref()).await
+    }
+
+    /// Probes a media URL via the external `yt-dlp` binary for title and available formats.
+    pub async fn probe_media(&self, url: &str) -> Result<MediaProbeInfo, CoreError> {
+        let configured = self.lock_runtime().settings.ytdlp_path.clone();
+        ytdlp::probe_media(configured.as_deref(), url).await
     }
 
     /// Probes a remote URL for filename, size, resumability, and auto-detected category.
@@ -1145,12 +1350,26 @@ impl Manager {
     fn spawn_scheduler_loop(&self, tick: Duration, mut shutdown_rx: watch::Receiver<bool>) {
         let manager = self.clone();
         tokio::spawn(async move {
+            let mut last_yield_check = std::time::Instant::now()
+                .checked_sub(BANDWIDTH_YIELD_POLL_INTERVAL)
+                .unwrap_or_else(std::time::Instant::now);
             loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
                 if let Err(err) = manager.scheduler_tick() {
                     warn!(%err, "scheduler tick error");
+                }
+                if last_yield_check.elapsed() >= BANDWIDTH_YIELD_POLL_INTERVAL {
+                    let yield_enabled = manager.lock_runtime().settings.bandwidth_yield_enabled;
+                    if yield_enabled {
+                        let m = manager.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            m.evaluate_bandwidth_yield();
+                        })
+                        .await;
+                    }
+                    last_yield_check = std::time::Instant::now();
                 }
 
                 tokio::select! {
@@ -1288,6 +1507,17 @@ impl Manager {
 
             let mut ticker = tokio::time::interval(Duration::from_millis(250));
             let mut last_name: Option<String> = None;
+
+            let actual_dir = handle.output_folder();
+            if actual_dir != dl_dir.as_path()
+                && manager
+                    .inner
+                    .db
+                    .update_download_dir(&dl_id, actual_dir)
+                    .is_ok()
+            {
+                manager.emit_download_updated(&dl_id);
+            }
 
             loop {
                 tokio::select! {
@@ -1485,11 +1715,308 @@ impl Manager {
         Ok(())
     }
 
+    fn start_ytdlp_download(
+        &self,
+        dl: DownloadRecord,
+        queue: &QueueRecord,
+    ) -> Result<(), CoreError> {
+        let (configured_path, effective_global_cap) = {
+            let rt = self.lock_runtime();
+            (
+                rt.settings.ytdlp_path.clone(),
+                rt.effective_global_speed_limit(),
+            )
+        };
+
+        let Some(bin_path) = ytdlp::resolve_ytdlp_binary(configured_path.as_deref()) else {
+            let msg = "yt-dlp binary not found on PATH or in Settings";
+            self.inner
+                .db
+                .update_download_status(&dl.id, DownloadState::Failed, Some(msg))?;
+            self.emit_download_updated(&dl.id);
+            return Ok(());
+        };
+
+        self.inner
+            .db
+            .update_download_status(&dl.id, DownloadState::Probing, None)?;
+
+        let stop_notify = Arc::new(Notify::new());
+        {
+            let mut rt = self.lock_runtime();
+            rt.active.insert(
+                dl.id.clone(),
+                ActiveTask {
+                    queue_id: queue.id.clone(),
+                    controller: TaskControl::Ytdlp(Arc::clone(&stop_notify)),
+                    stop_reason: None,
+                },
+            );
+        }
+        self.emit_download_updated(&dl.id);
+
+        let manager = self.clone();
+        let dl_id = dl.id.clone();
+        let dl_url = dl.url.clone();
+        let dl_dir = dl.dir.clone();
+        let dl_filename = dl.filename.clone();
+        let format_selector = dl
+            .ytdlp_format
+            .clone()
+            .unwrap_or_else(|| ytdlp::DEFAULT_YTDLP_FORMAT.to_owned());
+        let queue_id = queue.id.clone();
+        let queue_cap = queue.speed_limit;
+
+        // Compute effective rate cap for yt-dlp (--limit-rate takes bytes/sec).
+        let rate_cap = match (effective_global_cap, queue_cap) {
+            (0, 0) => 0,
+            (g, 0) => g,
+            (0, q) => q,
+            (g, q) => g.min(q),
+        };
+
+        info!(
+            id = %dl_id,
+            url = %dl_url,
+            format = %format_selector,
+            bin = %bin_path.display(),
+            "starting external yt-dlp download"
+        );
+
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, BufReader};
+            use tokio::process::Command;
+
+            if let Err(err) = tokio::fs::create_dir_all(&dl_dir).await {
+                let mut rt = manager.lock_runtime();
+                rt.active.remove(&dl_id);
+                drop(rt);
+                let _ = manager.inner.db.update_download_status(
+                    &dl_id,
+                    DownloadState::Failed,
+                    Some(&format!("failed to create output directory: {err}")),
+                );
+                manager.emit_download_updated(&dl_id);
+                manager.wake_scheduler();
+                return;
+            }
+
+            let output_template = match dl_filename.as_deref() {
+                Some(name) if !name.trim().is_empty() => {
+                    let safe = sanitize_filename(name);
+                    if safe.contains('.') {
+                        dl_dir.join(safe)
+                    } else {
+                        dl_dir.join(format!("{safe}.%(ext)s"))
+                    }
+                }
+                _ => dl_dir.join("%(title).200B.%(ext)s"),
+            };
+
+            let mut cmd = Command::new(&bin_path);
+            cmd.args([
+                "--newline",
+                "--no-playlist",
+                "--no-warnings",
+                "--continue",
+                "--progress-template",
+                "download:PHOTON_PROGRESS %(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.status)s",
+                "--print",
+                "after_move:PHOTON_FILE %(filepath)s",
+                "-f",
+                &format_selector,
+                "-o",
+            ])
+            .arg(&output_template);
+
+            if rate_cap > 0 {
+                cmd.args(["--limit-rate", &rate_cap.to_string()]);
+            }
+
+            cmd.arg("--")
+                .arg(&dl_url)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+
+            let mut child = match cmd.spawn() {
+                Ok(c) => c,
+                Err(err) => {
+                    {
+                        let mut rt = manager.lock_runtime();
+                        rt.active.remove(&dl_id);
+                    }
+                    let _ = manager.inner.db.update_download_status(
+                        &dl_id,
+                        DownloadState::Failed,
+                        Some(&format!("failed to launch yt-dlp: {err}")),
+                    );
+                    manager.emit_download_updated(&dl_id);
+                    manager.wake_scheduler();
+                    return;
+                }
+            };
+
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let stderr_task = tokio::spawn(async move {
+                let mut err_lines = Vec::new();
+                if let Some(se) = stderr {
+                    let mut reader = BufReader::new(se).lines();
+                    while let Ok(Some(line)) = reader.next_line().await {
+                        if !line.trim().is_empty() {
+                            err_lines.push(line);
+                        }
+                    }
+                }
+                err_lines.join(" | ")
+            });
+
+            let mut final_filepath: Option<PathBuf> = None;
+            let mut last_bytes_done: u64 = 0;
+            let mut last_total: Option<u64> = None;
+            let mut was_stopped = false;
+
+            if let Some(so) = stdout {
+                let mut lines = BufReader::new(so).lines();
+                loop {
+                    tokio::select! {
+                        () = stop_notify.notified() => {
+                            was_stopped = true;
+                            let _ = child.kill().await;
+                            break;
+                        }
+                        line_res = lines.next_line() => {
+                            match line_res {
+                                Ok(Some(line)) => {
+                                    if let Some(path) = ytdlp::parse_filepath_line(&line) {
+                                        final_filepath = Some(path);
+                                    } else if let Some(prog) = ytdlp::parse_progress_line(&line) {
+                                        last_bytes_done = prog.downloaded_bytes;
+                                        if prog.total_bytes.is_some() {
+                                            last_total = prog.total_bytes;
+                                        }
+                                        let _ = manager.inner.db.update_download_progress(
+                                            &dl_id,
+                                            None,
+                                            None,
+                                            last_total,
+                                            last_bytes_done,
+                                            DownloadState::Downloading,
+                                            None,
+                                        );
+                                        let _ = manager.inner.event_tx.send(
+                                            CoreEvent::DownloadProgress {
+                                                id: dl_id.clone(),
+                                                bytes_done: last_bytes_done,
+                                                total: last_total,
+                                                speed_bps: prog.speed_bps,
+                                                active_connections: 1,
+                                                status: DownloadState::Downloading,
+                                                segments: Vec::new(),
+                                            },
+                                        );
+                                    }
+                                }
+                                Ok(None) | Err(_) => break,
+                            }
+                        }
+                    }
+                }
+            }
+
+            let exit_status = child.wait().await;
+            let stderr_text = stderr_task.await.unwrap_or_default();
+
+            let (final_queue_id, stop_reason) = {
+                let mut rt = manager.lock_runtime();
+                match rt.active.remove(&dl_id) {
+                    Some(task) => (task.queue_id, task.stop_reason),
+                    None => (queue_id, None),
+                }
+            };
+
+            if was_stopped || stop_reason.is_some() {
+                let next_state = match stop_reason {
+                    Some(StopReason::UserCancel) => DownloadState::Cancelled,
+                    Some(StopReason::SchedulePause) => DownloadState::Queued,
+                    Some(StopReason::Shutdown) => DownloadState::Downloading,
+                    _ => DownloadState::Paused,
+                };
+                let _ = manager
+                    .inner
+                    .db
+                    .update_download_status(&dl_id, next_state, None);
+                manager.emit_download_updated(&dl_id);
+                manager.wake_scheduler();
+                return;
+            }
+
+            match exit_status {
+                Ok(status) if status.success() => {
+                    let final_name = final_filepath
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .or(dl_filename);
+                    let file_size = match &final_filepath {
+                        Some(p) => tokio::fs::metadata(p).await.ok().map(|m| m.len()),
+                        None => None,
+                    }
+                    .or(last_total);
+                    let bytes_done = file_size.unwrap_or(last_bytes_done);
+
+                    let _ = manager.inner.db.mark_download_finished(
+                        &dl_id,
+                        DownloadState::Completed,
+                        unix_now_secs(),
+                        None,
+                        final_name.as_deref(),
+                        file_size,
+                        bytes_done,
+                        None,
+                        None,
+                    );
+                    manager.emit_download_updated(&dl_id);
+                    manager.check_queue_completed(&final_queue_id);
+                }
+                Ok(status) => {
+                    let msg = if stderr_text.is_empty() {
+                        format!("yt-dlp exited with status {status}")
+                    } else {
+                        format!("yt-dlp failed: {stderr_text}")
+                    };
+                    let _ = manager.inner.db.update_download_status(
+                        &dl_id,
+                        DownloadState::Failed,
+                        Some(&msg),
+                    );
+                    manager.emit_download_updated(&dl_id);
+                }
+                Err(err) => {
+                    let _ = manager.inner.db.update_download_status(
+                        &dl_id,
+                        DownloadState::Failed,
+                        Some(&format!("yt-dlp process error: {err}")),
+                    );
+                    manager.emit_download_updated(&dl_id);
+                }
+            }
+
+            manager.wake_scheduler();
+        });
+
+        Ok(())
+    }
+
     fn start_queued_download(
         &self,
         dl: DownloadRecord,
         queue: &QueueRecord,
     ) -> Result<(), CoreError> {
+        if dl.ytdlp_format.is_some() {
+            return self.start_ytdlp_download(dl, queue);
+        }
         if torrent::is_torrent_source(&dl.url)
             || torrent::is_torrent_metadata(dl.filename.as_deref(), None)
         {
@@ -1548,6 +2075,7 @@ impl Manager {
             speed_limit: None,
             queue_limiter: Some(queue_limiter),
             max_connections: Some(max_connections),
+            mirror_urls: dl.mirror_urls.clone(),
         };
 
         let maybe_part = dl

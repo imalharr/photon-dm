@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { api } from "../api/tauri";
 import type {
   AppSettings,
+  BandwidthYieldStatus,
   CoreEventBatch,
   DownloadRecord,
   HostLimitItem,
@@ -10,9 +11,19 @@ import type {
   SidebarFilter,
   SortColumn,
   SortDirection,
+  ToastItem,
+  ToastKind,
+  YtdlpStatus,
 } from "../types";
 
 const MAX_SPEED_SAMPLES = 60;
+const MAX_TOASTS = 4;
+let toastCounter = 0;
+
+function nextToastId(): string {
+  toastCounter += 1;
+  return `toast-${toastCounter}-${Date.now()}`;
+}
 
 export type ActiveView = "downloads" | "queues" | "settings";
 
@@ -22,6 +33,8 @@ interface AppStoreState {
   queues: QueueRecord[];
   settings: AppSettings | null;
   hostLimits: HostLimitItem[];
+  bandwidthYield: BandwidthYieldStatus | null;
+  ytdlpStatus: YtdlpStatus | null;
   activeView: ActiveView;
   filter: SidebarFilter;
   searchQuery: string;
@@ -34,9 +47,11 @@ interface AppStoreState {
   sidebarOpen: boolean;
   consoleCollapsed: boolean;
   errorBanner: string | null;
+  toasts: ToastItem[];
 
   refreshAll: () => Promise<void>;
   refreshHostLimits: () => Promise<void>;
+  refreshYtdlpStatus: () => Promise<void>;
   applyEventBatch: (batch: CoreEventBatch) => void;
   setActiveView: (view: ActiveView) => void;
   setFilter: (filter: SidebarFilter) => void;
@@ -53,14 +68,21 @@ interface AppStoreState {
   setConsoleCollapsed: (collapsed: boolean) => void;
   setSettings: (settings: AppSettings) => void;
   setErrorBanner: (msg: string | null) => void;
+  pushToast: (input: { kind: ToastKind; message: string; durationMs?: number }) => string;
+  dismissToast: (id: string) => void;
+  clearToasts: () => void;
+  upsertQueue: (queue: QueueRecord) => void;
+  removeQueueLocal: (id: string) => void;
 }
 
-export const useAppStore = create<AppStoreState>((set) => ({
+export const useAppStore = create<AppStoreState>((set, get) => ({
   downloads: [],
   metricsById: {},
   queues: [],
   settings: null,
   hostLimits: [],
+  bandwidthYield: null,
+  ytdlpStatus: null,
   activeView: "downloads",
   filter: { kind: "status", value: "all" },
   searchQuery: "",
@@ -73,18 +95,29 @@ export const useAppStore = create<AppStoreState>((set) => ({
   sidebarOpen: false,
   consoleCollapsed: false,
   errorBanner: null,
+  toasts: [],
 
   refreshAll: async () => {
     try {
-      const [downloads, queues, settings, hostLimits] = await Promise.all([
+      const [downloads, queues, settings, hostLimits, bandwidthYield] = await Promise.all([
         api.listDownloads(),
         api.listQueues(),
         api.getSettings(),
         api.listHostLimits(),
+        typeof api.getBandwidthYieldStatus === "function"
+          ? api.getBandwidthYieldStatus().catch(() => null)
+          : Promise.resolve(null),
       ]);
-      set({ downloads, queues, settings, hostLimits, errorBanner: null });
+      set({
+        downloads,
+        queues,
+        settings,
+        hostLimits,
+        bandwidthYield,
+        errorBanner: null,
+      });
     } catch (err) {
-      set({ errorBanner: String(err) });
+      get().setErrorBanner(String(err));
     }
   },
 
@@ -93,7 +126,17 @@ export const useAppStore = create<AppStoreState>((set) => ({
       const hostLimits = await api.listHostLimits();
       set({ hostLimits });
     } catch (err) {
-      set({ errorBanner: String(err) });
+      get().setErrorBanner(String(err));
+    }
+  },
+
+  refreshYtdlpStatus: async () => {
+    if (typeof api.detectYtdlp !== "function") return;
+    try {
+      const ytdlpStatus = await api.detectYtdlp();
+      set({ ytdlpStatus });
+    } catch {
+      set({ ytdlpStatus: { available: false, resolved_path: null, version: null } });
     }
   },
 
@@ -105,6 +148,7 @@ export const useAppStore = create<AppStoreState>((set) => ({
       let selectedIds = state.selectedIds;
       let filter = state.filter;
       let settings = state.settings;
+      let bandwidthYield = state.bandwidthYield;
       let downloadsCloned = false;
       let queuesCloned = false;
       let metricsCloned = false;
@@ -260,12 +304,24 @@ export const useAppStore = create<AppStoreState>((set) => ({
             }
             break;
           }
+          case "bandwidth_yield_changed": {
+            bandwidthYield = ev.status;
+            break;
+          }
           default:
             break;
         }
       }
 
-      return { downloads, queues, metricsById, selectedIds, filter, settings };
+      return {
+        downloads,
+        queues,
+        metricsById,
+        selectedIds,
+        filter,
+        settings,
+        bandwidthYield,
+      };
     });
   },
 
@@ -336,5 +392,65 @@ export const useAppStore = create<AppStoreState>((set) => ({
 
   setSettings: (settings) => set({ settings }),
 
-  setErrorBanner: (errorBanner) => set({ errorBanner }),
+  setErrorBanner: (errorBanner) => {
+    set({ errorBanner });
+    if (errorBanner && errorBanner.trim().length > 0) {
+      get().pushToast({ kind: "error", message: errorBanner });
+    }
+  },
+
+  pushToast: ({ kind, message, durationMs }) => {
+    const id = nextToastId();
+    const resolvedDuration =
+      durationMs !== undefined ? durationMs : kind === "error" ? 5500 : 3200;
+    const item: ToastItem = {
+      id,
+      kind,
+      message,
+      durationMs: resolvedDuration,
+    };
+
+    set((state) => {
+      const latest = state.toasts[state.toasts.length - 1];
+      if (latest && latest.kind === kind && latest.message === message) {
+        return {
+          toasts: [...state.toasts.slice(0, -1), item],
+        };
+      }
+      const next = [...state.toasts, item];
+      if (next.length > MAX_TOASTS) {
+        return { toasts: next.slice(next.length - MAX_TOASTS) };
+      }
+      return { toasts: next };
+    });
+
+    return id;
+  },
+
+  dismissToast: (id) =>
+    set((state) => ({
+      toasts: state.toasts.filter((t) => t.id !== id),
+    })),
+
+  clearToasts: () => set({ toasts: [] }),
+
+  upsertQueue: (queue) =>
+    set((state) => {
+      const idx = state.queues.findIndex((q) => q.id === queue.id);
+      if (idx >= 0) {
+        const next = [...state.queues];
+        next[idx] = queue;
+        return { queues: next };
+      }
+      return { queues: [...state.queues, queue] };
+    }),
+
+  removeQueueLocal: (id) =>
+    set((state) => ({
+      queues: state.queues.filter((q) => q.id !== id),
+      filter:
+        state.filter.kind === "queue" && state.filter.queueId === id
+          ? { kind: "status", value: "all" }
+          : state.filter,
+    })),
 }));

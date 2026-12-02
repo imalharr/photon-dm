@@ -110,12 +110,30 @@ export function statusLabel(status: DownloadState): string {
   }
 }
 
+const VIDEO_EXTENSIONS =
+  /\.(mp4|mkv|webm|avi|mov|m4v|wmv|flv|ts|m2ts|mpg|mpeg|ogv)(?:$|[?#])/i;
+
 export function isTorrentDownload(dl: DownloadRecord): boolean {
   const urlLower = dl.url.trim().toLowerCase();
   if (urlLower.startsWith("magnet:") || urlLower.endsWith(".torrent")) {
     return true;
   }
   return Boolean(dl.filename && dl.filename.toLowerCase().endsWith(".torrent"));
+}
+
+export function isVideoDownload(dl: DownloadRecord): boolean {
+  if (dl.category === "video") return true;
+  if (dl.filename && VIDEO_EXTENSIONS.test(dl.filename.trim())) return true;
+  if (dl.final_url && VIDEO_EXTENSIONS.test(dl.final_url.trim())) return true;
+  return VIDEO_EXTENSIONS.test(dl.url.trim());
+}
+
+export function canStreamTorrentVideo(dl: DownloadRecord): boolean {
+  return (
+    isTorrentDownload(dl) &&
+    isVideoDownload(dl) &&
+    (dl.status === "downloading" || dl.status === "completed")
+  );
 }
 
 export function parseUrlLines(raw: string): { valid: string[]; invalid: string[] } {

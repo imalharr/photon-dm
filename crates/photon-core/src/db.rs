@@ -17,7 +17,7 @@ use crate::models::{
 use crate::schedule::QueueSchedule;
 
 /// Current SQLite schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_SCHEMA_VERSION: u32 = 2;
 
 struct Migration {
     version: u32,
@@ -25,10 +25,11 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_schema",
-    sql: r#"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_schema",
+        sql: r#"
 CREATE TABLE IF NOT EXISTS queues (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL UNIQUE,
@@ -85,7 +86,16 @@ CREATE TABLE IF NOT EXISTS settings (
     value TEXT NOT NULL
 );
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "mirrors_and_ytdlp",
+        sql: r#"
+ALTER TABLE downloads ADD COLUMN mirror_urls_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE downloads ADD COLUMN ytdlp_format TEXT;
+"#,
+    },
+];
 
 /// Thread-safe handle to the Photon SQLite database.
 #[derive(Clone)]
@@ -148,18 +158,19 @@ impl Database {
     pub fn insert_download(&self, record: &DownloadRecord) -> Result<(), CoreError> {
         let conn = self.lock();
         let headers_json = serde_json::to_string(&record.headers)?;
+        let mirror_urls_json = serde_json::to_string(&record.mirror_urls)?;
         conn.execute(
             r#"
 INSERT INTO downloads (
     id, url, final_url, filename, dir, size, bytes_done, status, error,
     created_at, finished_at, queue_id, category, referrer, cookies_ref,
     had_cookies, headers_json, user_agent, checksum_expected, checksum_actual,
-    priority, position, file_missing
+    priority, position, file_missing, mirror_urls_json, ytdlp_format
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
     ?10, ?11, ?12, ?13, ?14, ?15,
     ?16, ?17, ?18, ?19, ?20,
-    ?21, ?22, ?23
+    ?21, ?22, ?23, ?24, ?25
 )
 "#,
             params![
@@ -186,6 +197,8 @@ INSERT INTO downloads (
                 record.priority,
                 record.position,
                 i64::from(record.file_missing),
+                mirror_urls_json,
+                record.ytdlp_format,
             ],
         )?;
         Ok(())
@@ -500,6 +513,17 @@ WHERE id = ?1
         let conn = self.lock();
         let changed = conn.execute("DELETE FROM downloads WHERE id = ?1", params![id])?;
         Ok(changed > 0)
+    }
+
+    /// Updates the destination directory of a download (for example when a multi-file
+    /// torrent resolves into its own `<downloads_dir>/Torrents/<name>` subfolder).
+    pub fn update_download_dir(&self, id: &str, dir: &Path) -> Result<(), CoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE downloads SET dir = ?2 WHERE id = ?1",
+            params![id, dir.to_string_lossy().as_ref()],
+        )?;
+        Ok(())
     }
 
     /// Updates `cookies_ref` for a download (for example when clearing or re-supplying cookies).
@@ -837,6 +861,11 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> 
     let category = Category::from_str(&cat_str).unwrap_or(Category::Other);
     let headers_json: String = row.get("headers_json")?;
     let headers: Vec<(String, String)> = serde_json::from_str(&headers_json).unwrap_or_default();
+    let mirror_urls_json: String = row
+        .get::<_, Option<String>>("mirror_urls_json")?
+        .unwrap_or_else(|| "[]".to_owned());
+    let mirror_urls: Vec<String> = serde_json::from_str(&mirror_urls_json).unwrap_or_default();
+    let ytdlp_format: Option<String> = row.get("ytdlp_format")?;
     let dir_str: String = row.get("dir")?;
     let size_opt: Option<i64> = row.get("size")?;
 
@@ -864,6 +893,8 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> 
         priority: row.get("priority")?,
         position: row.get("position")?,
         file_missing: row.get::<_, i64>("file_missing")? != 0,
+        mirror_urls,
+        ytdlp_format,
     })
 }
 

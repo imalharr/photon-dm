@@ -5,8 +5,9 @@ use std::process::Command;
 
 use futures_util::future::join_all;
 use photon_core::{
-    AddDownloadRequest, Category, DownloadFilter, DownloadRecord, DownloadState, PostAction,
-    ProbeInfo, QueueRecord, QueueUpdate, SpeedLimitTarget,
+    AddDownloadRequest, BandwidthYieldStatus, Category, DownloadFilter, DownloadRecord,
+    DownloadState, MediaProbeInfo, PostAction, ProbeInfo, QueueRecord, QueueUpdate,
+    SpeedLimitTarget, YtdlpStatus,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -38,6 +39,12 @@ pub struct AddDownloadInput {
     /// Add in paused state instead of starting immediately.
     #[serde(default)]
     pub start_paused: bool,
+    /// Optional alternate mirror URLs for multi-mirror racing and failover.
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+    /// Optional `yt-dlp` format selector to download via external `yt-dlp`.
+    #[serde(default)]
+    pub ytdlp_format: Option<String>,
 }
 
 /// Result of probing a single URL in the Add Download dialog.
@@ -201,6 +208,8 @@ pub fn svc_add_downloads(
             checksum_expected: item.checksum_expected,
             max_connections: item.max_connections,
             start_paused: item.start_paused,
+            mirror_urls: item.mirror_urls,
+            ytdlp_format: item.ytdlp_format,
             ..AddDownloadRequest::default()
         };
         let record = state.manager.add_download(req).map_err(|e| e.to_string())?;
@@ -533,6 +542,28 @@ pub fn check_disk_space(path: String) -> Result<photon_core::DiskSpaceInfo, Stri
 }
 
 #[tauri::command]
+pub fn get_bandwidth_yield_status(state: State<'_, AppState>) -> BandwidthYieldStatus {
+    state.manager.bandwidth_yield_status()
+}
+
+#[tauri::command]
+pub async fn detect_ytdlp(state: State<'_, AppState>) -> Result<YtdlpStatus, String> {
+    Ok(state.manager.detect_ytdlp().await)
+}
+
+#[tauri::command]
+pub async fn probe_media_url(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<MediaProbeInfo, String> {
+    state
+        .manager
+        .probe_media(&url)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub async fn stream_torrent_video(
     state: State<'_, AppState>,
     id: String,
@@ -637,6 +668,8 @@ mod tests {
                     checksum_expected: None,
                     max_connections: Some(4),
                     start_paused: true,
+                    mirror_urls: Vec::new(),
+                    ytdlp_format: None,
                 },
                 AddDownloadInput {
                     url: "https://example.com/doc.pdf".to_owned(),
@@ -649,6 +682,8 @@ mod tests {
                     checksum_expected: None,
                     max_connections: None,
                     start_paused: false,
+                    mirror_urls: Vec::new(),
+                    ytdlp_format: None,
                 },
             ],
         )

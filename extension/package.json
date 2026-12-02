@@ -1,6 +1,6 @@
 {
   "name": "photon-extension",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Browser extension (Chrome and Firefox MV3) for Photon download manager",

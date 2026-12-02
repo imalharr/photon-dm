@@ -62,6 +62,8 @@ export interface DownloadRecord {
   priority: number;
   position: number;
   file_missing: boolean;
+  mirror_urls?: string[];
+  ytdlp_format?: string | null;
 }
 
 export interface SegmentSnapshot {
@@ -120,6 +122,10 @@ export interface AppSettings {
   allow_power_actions: boolean;
   auto_unpack?: boolean;
   delete_archive_after_unpack?: boolean;
+  bandwidth_yield_enabled?: boolean;
+  bandwidth_yield_limit_bps?: number;
+  bandwidth_yield_processes?: string[];
+  ytdlp_path?: string | null;
   category_dirs: Record<Category, string>;
   start_minimized_to_tray: boolean;
   close_to_tray: boolean;
@@ -156,6 +162,46 @@ export interface AddDownloadInput {
   checksum_expected?: string | null;
   max_connections?: number | null;
   start_paused?: boolean;
+  mirror_urls?: string[];
+  ytdlp_format?: string | null;
+}
+
+export type YieldTriggerKind = "game" | "voice_call" | "custom";
+
+export interface YieldTrigger {
+  kind: YieldTriggerKind;
+  process_name: string;
+}
+
+export interface BandwidthYieldStatus {
+  active: boolean;
+  enabled: boolean;
+  trigger: YieldTrigger | null;
+  effective_limit_bps: number;
+  saved_limit_bps: number;
+}
+
+export interface YtdlpStatus {
+  available: boolean;
+  resolved_path: string | null;
+  version: string | null;
+}
+
+export interface MediaFormat {
+  format_id: string;
+  label: string;
+  ext: string;
+  resolution: string | null;
+  filesize: number | null;
+  audio_only: boolean;
+}
+
+export interface MediaProbeInfo {
+  url: string;
+  title: string;
+  uploader: string | null;
+  duration_secs: number | null;
+  formats: MediaFormat[];
 }
 
 export interface HostLimitItem {
@@ -183,6 +229,7 @@ export type CoreEvent =
   | { event: "queue_removed"; id: string }
   | { event: "queue_completed"; queue_id: string; action: PostAction }
   | { event: "settings_updated"; settings: Record<string, unknown> }
+  | { event: "bandwidth_yield_changed"; status: BandwidthYieldStatus }
   | { event: "focus_requested" };
 
 export interface CoreEventBatch {
@@ -213,3 +260,14 @@ export interface LiveTransferMetrics {
   segments: SegmentSnapshot[];
   speed_history: number[];
 }
+
+export type ToastKind = "error" | "success" | "info";
+
+export interface ToastItem {
+  id: string;
+  kind: ToastKind;
+  message: string;
+  durationMs: number;
+}
+
+export type SpeedUnit = "kib" | "mib";

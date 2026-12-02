@@ -7,8 +7,13 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+use crate::bandwidth_yield::{BandwidthYieldStatus, DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS};
 use crate::category::{Category, default_category_dirs};
 use crate::schedule::QueueSchedule;
+
+const fn default_bandwidth_yield_limit_bps() -> u64 {
+    DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS
+}
 
 /// Identifier of the built-in default queue.
 pub const DEFAULT_QUEUE_ID: &str = "default";
@@ -150,6 +155,12 @@ pub struct DownloadRecord {
     pub position: i64,
     /// Flagged `true` on startup if a finished file no longer exists on disk.
     pub file_missing: bool,
+    /// Optional alternate mirror URLs for multi-mirror racing and failover.
+    #[serde(default)]
+    pub mirror_urls: Vec<String>,
+    /// Optional `yt-dlp` format selector when downloading via external `yt-dlp`.
+    #[serde(default)]
+    pub ytdlp_format: Option<String>,
 }
 
 impl fmt::Debug for DownloadRecord {
@@ -181,6 +192,8 @@ impl fmt::Debug for DownloadRecord {
             .field("priority", &self.priority)
             .field("position", &self.position)
             .field("file_missing", &self.file_missing)
+            .field("mirror_urls", &self.mirror_urls)
+            .field("ytdlp_format", &self.ytdlp_format)
             .finish()
     }
 }
@@ -218,6 +231,10 @@ pub struct AddDownloadRequest {
     pub start_paused: bool,
     /// Optional per-download connection limit override (`1..=32`).
     pub max_connections: Option<usize>,
+    /// Optional alternate mirror URLs for multi-mirror racing and failover.
+    pub mirror_urls: Vec<String>,
+    /// Optional `yt-dlp` format selector to download this URL via external `yt-dlp`.
+    pub ytdlp_format: Option<String>,
 }
 
 impl fmt::Debug for AddDownloadRequest {
@@ -238,6 +255,8 @@ impl fmt::Debug for AddDownloadRequest {
             .field("mime_type", &self.mime_type)
             .field("start_paused", &self.start_paused)
             .field("max_connections", &self.max_connections)
+            .field("mirror_urls", &self.mirror_urls)
+            .field("ytdlp_format", &self.ytdlp_format)
             .finish()
     }
 }
@@ -376,6 +395,18 @@ pub struct Settings {
     /// extraction. Off (`false`) by default.
     #[serde(default)]
     pub delete_archive_after_unpack: bool,
+    /// When `true`, automatically drops the global speed cap while a game or voice call is active.
+    #[serde(default)]
+    pub bandwidth_yield_enabled: bool,
+    /// Temporary global speed cap (bytes/sec) enforced while bandwidth yield is active.
+    #[serde(default = "default_bandwidth_yield_limit_bps")]
+    pub bandwidth_yield_limit_bps: u64,
+    /// Optional user-defined process names that also trigger bandwidth yield.
+    #[serde(default)]
+    pub bandwidth_yield_processes: Vec<String>,
+    /// Optional explicit path to an external `yt-dlp` binary (`None` = auto-detect on `PATH`).
+    #[serde(default)]
+    pub ytdlp_path: Option<String>,
     /// Configurable default output directory per file category.
     pub category_dirs: BTreeMap<Category, PathBuf>,
 }
@@ -392,6 +423,10 @@ impl Settings {
             allow_power_actions: false,
             auto_unpack: false,
             delete_archive_after_unpack: false,
+            bandwidth_yield_enabled: false,
+            bandwidth_yield_limit_bps: DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS,
+            bandwidth_yield_processes: Vec::new(),
+            ytdlp_path: None,
             category_dirs: default_category_dirs(base_downloads_dir),
         }
     }
@@ -455,6 +490,11 @@ pub enum CoreEvent {
     SettingsUpdated {
         /// Updated settings snapshot.
         settings: Settings,
+    },
+    /// Gaming / Call Bandwidth Yield runtime status changed.
+    BandwidthYieldChanged {
+        /// Current bandwidth yield status snapshot.
+        status: BandwidthYieldStatus,
     },
     /// Another instance requested the UI window to focus.
     FocusRequested,

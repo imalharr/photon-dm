@@ -1,5 +1,8 @@
+import { useRef } from "react";
+import { X } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
+import { formatFilterLabel, isDefaultFilter } from "../utils/filters";
 
 export function Toolbar() {
   const activeView = useAppStore((s) => s.activeView);
@@ -9,11 +12,20 @@ export function Toolbar() {
   const closeSidebar = useAppStore((s) => s.closeSidebar);
   const selectedIds = useAppStore((s) => s.selectedIds);
   const downloads = useAppStore((s) => s.downloads);
+  const queues = useAppStore((s) => s.queues);
+  const filter = useAppStore((s) => s.filter);
+  const setFilter = useAppStore((s) => s.setFilter);
   const settings = useAppStore((s) => s.settings);
   const searchQuery = useAppStore((s) => s.searchQuery);
   const setSearchQuery = useAppStore((s) => s.setSearchQuery);
   const openAddDialog = useAppStore((s) => s.openAddDialog);
   const setErrorBanner = useAppStore((s) => s.setErrorBanner);
+
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  const showFilterChip =
+    activeView === "downloads" && !sidebarOpen && !isDefaultFilter(filter);
+  const activeFilterLabel = showFilterChip ? formatFilterLabel(filter, queues) : "";
 
   const selectedRecords = downloads.filter((d) => selectedIds.includes(d.id));
   const hasSelection = selectedRecords.length > 0;
@@ -144,6 +156,21 @@ export function Toolbar() {
           </button>
         </nav>
 
+        {showFilterChip && (
+          <div className="active-filter-chip">
+            <span className="active-filter-chip-label">{activeFilterLabel}</span>
+            <button
+              type="button"
+              className="active-filter-clear"
+              aria-label={`Clear ${activeFilterLabel} filter`}
+              title="Clear filter"
+              onClick={() => setFilter({ kind: "status", value: "all" })}
+            >
+              <X size={12} aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
         {activeView === "downloads" && hasSelection && (
           <div className="toolbar-selection-actions">
             {canPause && (
@@ -190,14 +217,43 @@ export function Toolbar() {
 
       <div className="header-right">
         {activeView === "downloads" && (
-          <input
-            type="text"
-            className="search-input"
-            aria-label="Search downloads"
-            placeholder="Filter by name or source"
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-          />
+          <div className="search-field">
+            <input
+              id="downloads-search-input"
+              ref={searchInputRef}
+              type="text"
+              className="search-input"
+              aria-label="Search downloads"
+              placeholder="Filter by name or source"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  if (searchQuery.length > 0) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setSearchQuery("");
+                  } else {
+                    e.currentTarget.blur();
+                  }
+                }
+              }}
+            />
+            {searchQuery.length > 0 && (
+              <button
+                type="button"
+                className="search-clear-btn"
+                aria-label="Clear search"
+                title="Clear search"
+                onClick={() => {
+                  setSearchQuery("");
+                  searchInputRef.current?.focus();
+                }}
+              >
+                <X size={12} aria-hidden="true" />
+              </button>
+            )}
+          </div>
         )}
         <button
           type="button"

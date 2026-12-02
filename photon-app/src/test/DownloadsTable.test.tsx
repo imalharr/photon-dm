@@ -1,5 +1,6 @@
-import { render, screen, fireEvent } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { act, render, screen, fireEvent, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../api/tauri";
 import { DownloadsTable } from "../components/DownloadsTable";
 import { useAppStore } from "../store/useAppStore";
 import type { DownloadRecord } from "../types";
@@ -46,6 +47,7 @@ function makeDownload(overrides: Partial<DownloadRecord> & { id: string }): Down
 
 describe("DownloadsTable", () => {
   beforeEach(() => {
+    vi.clearAllMocks();
     useAppStore.setState({
       downloads: [
         makeDownload({ id: "b", filename: "beta.tar.xz", size: 2048, created_at: 100 }),
@@ -71,7 +73,13 @@ describe("DownloadsTable", () => {
       selectedIds: [],
       lastSelectedId: null,
       metricsById: {},
+      errorBanner: null,
+      toasts: [],
     });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
   });
 
   it("renders rows sorted by name and toggles sort direction on header click", () => {
@@ -134,5 +142,86 @@ describe("DownloadsTable", () => {
     const renderedRows = screen.getAllByRole("row").slice(1);
     expect(renderedRows.length).toBeGreaterThan(0);
     expect(renderedRows.length).toBeLessThan(100);
+  });
+
+  it("renders inline row quick actions and calls APIs without changing row selection", () => {
+    useAppStore.setState({
+      downloads: [
+        makeDownload({ id: "dl-active", filename: "active.iso", status: "downloading" }),
+        makeDownload({ id: "dl-queued", filename: "queued.iso", status: "queued" }),
+        makeDownload({ id: "dl-paused", filename: "paused.iso", status: "paused" }),
+        makeDownload({ id: "dl-failed", filename: "failed.iso", status: "failed" }),
+      ],
+      selectedIds: ["dl-paused"],
+      lastSelectedId: "dl-paused",
+    });
+
+    render(<DownloadsTable />);
+
+    expect(screen.getByRole("button", { name: "Pause active.iso" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume active.iso" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Pause queued.iso" })).toBeInTheDocument();
+
+    expect(screen.getByRole("button", { name: "Resume paused.iso" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Pause paused.iso" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Resume failed.iso" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Pause active.iso" }));
+    expect(api.pauseDownload).toHaveBeenCalledWith("dl-active");
+    expect(useAppStore.getState().selectedIds).toEqual(["dl-paused"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Resume failed.iso" }));
+    expect(api.resumeDownload).toHaveBeenCalledWith("dl-failed");
+    expect(useAppStore.getState().selectedIds).toEqual(["dl-paused"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Open folder for active.iso" }));
+    expect(api.openFolder).toHaveBeenCalledWith("/home/user/Downloads");
+    expect(useAppStore.getState().selectedIds).toEqual(["dl-paused"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove queued.iso" }));
+    expect(api.removeDownload).toHaveBeenCalledWith("dl-queued", false);
+    expect(useAppStore.getState().selectedIds).toEqual(["dl-paused"]);
+  });
+
+  it("handles Enter and Space on rows without collapsing existing multi-selection", () => {
+    render(<DownloadsTable />);
+
+    const rows = screen.getAllByRole("row").slice(1);
+    fireEvent.keyDown(rows[0]!, { key: "Enter" });
+    expect(useAppStore.getState().selectedIds).toEqual(["a"]);
+
+    act(() => {
+      useAppStore.setState({ selectedIds: ["a", "b"], lastSelectedId: "b" });
+    });
+    fireEvent.keyDown(rows[0]!, { key: " " });
+    expect(useAppStore.getState().selectedIds).toEqual(["a", "b"]);
+
+    fireEvent.keyDown(rows[2]!, { key: " " });
+    expect(useAppStore.getState().selectedIds).toEqual(["c"]);
+  });
+
+  it("emits a success toast when Copy URL is clicked in context menu", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    render(<DownloadsTable />);
+    const rows = screen.getAllByRole("row").slice(1);
+    fireEvent.contextMenu(rows[0]!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy URL" }));
+
+    expect(writeText).toHaveBeenCalledWith("https://example.com/a.iso");
+    await waitFor(() => {
+      expect(useAppStore.getState().toasts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            kind: "success",
+            message: "URL copied to clipboard",
+          }),
+        ]),
+      );
+    });
   });
 });

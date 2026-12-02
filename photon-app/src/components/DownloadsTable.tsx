@@ -13,8 +13,10 @@ import {
 } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
-import type { DownloadRecord, SidebarFilter, SortColumn } from "../types";
+import type { DownloadRecord, SortColumn } from "../types";
+import { matchesFilter } from "../utils/filters";
 import {
+  canStreamTorrentVideo,
   displayName,
   formatBytes,
   formatEta,
@@ -27,28 +29,6 @@ import {
 } from "../utils/format";
 
 const ROW_HEIGHT = 74;
-
-function matchesFilter(dl: DownloadRecord, filter: SidebarFilter): boolean {
-  if (filter.kind === "queue") return dl.queue_id === filter.queueId;
-  if (filter.kind === "category") return dl.category === filter.category;
-  switch (filter.value) {
-    case "all":
-      return true;
-    case "downloading":
-      return dl.status === "downloading" || dl.status === "probing";
-    case "queued":
-      return dl.status === "queued" || dl.status === "paused";
-    case "completed":
-      return dl.status === "completed" || dl.status === "verified";
-    case "failed":
-      return (
-        dl.status === "failed" ||
-        dl.status === "checksum_mismatch" ||
-        dl.status === "auth_required" ||
-        dl.status === "cancelled"
-      );
-  }
-}
 
 function sourceHost(dl: DownloadRecord): string {
   if (isTorrentDownload(dl)) return "BitTorrent swarm";
@@ -78,6 +58,7 @@ export function DownloadsTable() {
   const selectRow = useAppStore((s) => s.selectRow);
   const openAddDialog = useAppStore((s) => s.openAddDialog);
   const setErrorBanner = useAppStore((s) => s.setErrorBanner);
+  const pushToast = useAppStore((s) => s.pushToast);
 
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -293,6 +274,14 @@ export function DownloadsTable() {
                 dl.status === "downloading" && eta !== "--"
                   ? `${eta} left`
                   : statusLabel(dl.status);
+              const canPause =
+                dl.status === "downloading" ||
+                dl.status === "probing" ||
+                dl.status === "queued";
+              const canResume =
+                dl.status === "paused" ||
+                dl.status === "failed" ||
+                dl.status === "auth_required";
 
               return (
                 <div
@@ -312,8 +301,20 @@ export function DownloadsTable() {
                     })
                   }
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
+                    if (e.target !== e.currentTarget) return;
+                    if (e.key === "Enter") {
                       e.preventDefault();
+                      e.stopPropagation();
+                      selectRow(dl.id, visibleIds, {
+                        shift: e.shiftKey,
+                        ctrl: e.ctrlKey || e.metaKey,
+                      });
+                    } else if (
+                      e.key === " " &&
+                      (!isSelected || e.shiftKey || e.ctrlKey || e.metaKey)
+                    ) {
+                      e.preventDefault();
+                      e.stopPropagation();
                       selectRow(dl.id, visibleIds, {
                         shift: e.shiftKey,
                         ctrl: e.ctrlKey || e.metaKey,
@@ -329,8 +330,72 @@ export function DownloadsTable() {
                 >
                   <div className="ledger-grid">
                     <div className="ledger-name-col">
-                      <div className="row-name" title={name}>
-                        {name}
+                      <div className="ledger-name-top">
+                        <div className="row-name" title={name}>
+                          {name}
+                        </div>
+                        <div className="row-actions">
+                          {canPause && (
+                            <button
+                              type="button"
+                              className="row-action-btn"
+                              aria-label={`Pause ${name}`}
+                              title="Pause"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void runAction(() => api.pauseDownload(dl.id));
+                              }}
+                              onKeyDown={(e) => e.stopPropagation()}
+                            >
+                              <Pause size={13} aria-hidden="true" />
+                            </button>
+                          )}
+                          {canResume && (
+                            <button
+                              type="button"
+                              className="row-action-btn"
+                              aria-label={`Resume ${name}`}
+                              title="Resume"
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                void runAction(() => api.resumeDownload(dl.id));
+                              }}
+                              onKeyDown={(e) => e.stopPropagation()}
+                            >
+                              <Play size={13} aria-hidden="true" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="row-action-btn"
+                            aria-label={`Open folder for ${name}`}
+                            title="Open folder"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void runAction(() => api.openFolder(dl.dir));
+                            }}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
+                            <FolderOpen size={13} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="row-action-btn danger"
+                            aria-label={`Remove ${name}`}
+                            title="Remove"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void runAction(() => api.removeDownload(dl.id, false));
+                            }}
+                            onKeyDown={(e) => e.stopPropagation()}
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
+                          </button>
+                        </div>
                       </div>
                       <div className="row-sub">
                         <span>{sourceHost(dl)}</span>
@@ -388,7 +453,9 @@ export function DownloadsTable() {
                   <div className="row-line" aria-hidden="true">
                     <i
                       className={isOk ? "ok" : isErr ? "err" : ""}
-                      style={{ width: `${isErr ? 100 : pct}%` }}
+                      style={{
+                        transform: `scaleX(${Math.max(0, Math.min(1, (isErr ? 100 : pct) / 100))})`,
+                      }}
                     />
                   </div>
                 </div>
@@ -405,9 +472,7 @@ export function DownloadsTable() {
           style={{ left: contextMenu.x, top: contextMenu.y }}
           onClick={(e) => e.stopPropagation()}
         >
-          {isTorrentDownload(contextMenu.record) &&
-            (contextMenu.record.status === "downloading" ||
-              contextMenu.record.status === "completed") && (
+          {canStreamTorrentVideo(contextMenu.record) && (
               <button
                 type="button"
                 role="menuitem"
@@ -461,9 +526,29 @@ export function DownloadsTable() {
             role="menuitem"
             className="context-menu-item"
             onClick={() => {
+              const count = contextTargets.length;
               const urls = contextTargets.map((d) => d.url).join("\n");
               setContextMenu(null);
-              void navigator.clipboard.writeText(urls).catch(() => {});
+              void navigator.clipboard
+                .writeText(urls)
+                .then(() => {
+                  pushToast({
+                    kind: "success",
+                    message:
+                      count > 1
+                        ? `Copied ${count} URLs to clipboard`
+                        : "URL copied to clipboard",
+                  });
+                })
+                .catch((err) => {
+                  pushToast({
+                    kind: "error",
+                    message:
+                      err instanceof Error
+                        ? err.message
+                        : "Failed to copy URL to clipboard",
+                  });
+                });
             }}
           >
             <Copy size={13} aria-hidden="true" />

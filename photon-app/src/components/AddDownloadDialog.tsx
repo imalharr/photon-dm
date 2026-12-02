@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { FileUp, FolderOpen, RefreshCw, X } from "lucide-react";
+import { ChevronRight, FileUp, Film, FolderOpen, RefreshCw, X } from "lucide-react";
 import { api, isTauriRuntime } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import {
@@ -8,9 +8,19 @@ import {
   type AddDownloadInput,
   type Category,
   type DiskSpaceInfo,
+  type MediaProbeInfo,
   type ProbeUrlOutcome,
 } from "../types";
 import { formatBytes, parseHeaderLines, parseUrlLines } from "../utils/format";
+
+function formatDuration(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+  return `${m}:${String(rem).padStart(2, "0")}`;
+}
 
 export function AddDownloadDialog() {
   const isOpen = useAppStore((s) => s.addDialogOpen);
@@ -26,11 +36,16 @@ export function AddDownloadDialog() {
   const [category, setCategory] = useState<Category | "auto">("auto");
   const [connections, setConnections] = useState(8);
   const [headersText, setHeadersText] = useState("");
+  const [mirrorsText, setMirrorsText] = useState("");
   const [checksum, setChecksum] = useState("");
   const [startPaused, setStartPaused] = useState(false);
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const [probing, setProbing] = useState(false);
   const [probeResults, setProbeResults] = useState<ProbeUrlOutcome[]>([]);
+  const [probingMedia, setProbingMedia] = useState(false);
+  const [mediaProbe, setMediaProbe] = useState<MediaProbeInfo | null>(null);
+  const [selectedMediaFormat, setSelectedMediaFormat] = useState("");
   const [diskInfo, setDiskInfo] = useState<DiskSpaceInfo | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -66,15 +81,49 @@ export function AddDownloadDialog() {
     setCategory("auto");
     setConnections(currentSettings?.default_max_connections ?? 8);
     setHeadersText("");
+    setMirrorsText("");
     setChecksum("");
     setStartPaused(false);
+    setAdvancedOpen(false);
     setProbeResults([]);
+    setMediaProbe(null);
+    setSelectedMediaFormat("");
     setFormError(null);
   }, [isOpen, initialUrls]);
 
   const parsed = useMemo(() => parseUrlLines(urlsText), [urlsText]);
+  const parsedMirrors = useMemo(() => parseUrlLines(mirrorsText), [mirrorsText]);
+  const singleHttpUrl =
+    parsed.valid.length === 1 && /^https?:\/\//i.test(parsed.valid[0] ?? "")
+      ? parsed.valid[0]!
+      : null;
+
+  const advancedCount =
+    (parsedMirrors.valid.length > 0 ? 1 : 0) +
+    (headersText.trim() ? 1 : 0) +
+    (checksum.trim() ? 1 : 0);
 
   if (!isOpen) return null;
+
+  const handleProbeMedia = async () => {
+    if (!singleHttpUrl) {
+      setFormError("Enter a single HTTP or HTTPS media URL to probe with yt-dlp.");
+      return;
+    }
+    setFormError(null);
+    setProbingMedia(true);
+    try {
+      const info = await api.probeMediaUrl(singleHttpUrl);
+      setMediaProbe(info);
+      setSelectedMediaFormat(info.formats[0]?.format_id ?? "bestvideo+bestaudio/best");
+    } catch (err) {
+      setMediaProbe(null);
+      setSelectedMediaFormat("");
+      setFormError(String(err));
+    } finally {
+      setProbingMedia(false);
+    }
+  };
 
   const handleProbe = async () => {
     if (parsed.valid.length === 0) {
@@ -118,7 +167,7 @@ export function AddDownloadDialog() {
     e.preventDefault();
     if (parsed.valid.length === 0) {
       setFormError(
-        "Enter an HTTP/HTTPS URL, magnet link, or choose a .torrent file.",
+        "Enter an HTTP/HTTPS URL, magnet link, or import a .torrent file.",
       );
       return;
     }
@@ -127,22 +176,36 @@ export function AddDownloadDialog() {
     try {
       const headers = parseHeaderLines(headersText);
       const probeMap = new Map(probeResults.map((r) => [r.url, r.info]));
+      const activeMediaProbe =
+        mediaProbe && singleHttpUrl && mediaProbe.url === singleHttpUrl
+          ? mediaProbe
+          : null;
+      const mirrorUrls =
+        singleHttpUrl && !activeMediaProbe
+          ? parsedMirrors.valid.filter((u) => /^https?:\/\//i.test(u) && u !== singleHttpUrl)
+          : [];
       const items: AddDownloadInput[] = parsed.valid.map((url) => {
         const info = probeMap.get(url);
         return {
           url,
           dir: folder.trim() || null,
-          filename_hint: info?.filename ?? null,
-          size_hint: info?.size ?? null,
+          filename_hint: activeMediaProbe?.title ?? info?.filename ?? null,
+          size_hint: activeMediaProbe ? null : (info?.size ?? null),
           queue_id: queueId || null,
           category: category === "auto" ? (info?.category ?? null) : category,
           headers,
           checksum_expected:
-            parsed.valid.length === 1 && checksum.trim() ? checksum.trim() : null,
+            parsed.valid.length === 1 && checksum.trim() && !activeMediaProbe
+              ? checksum.trim()
+              : null,
           max_connections: Number.isFinite(connections)
             ? Math.max(1, Math.min(32, Math.floor(connections)))
             : (settings?.default_max_connections ?? 8),
           start_paused: startPaused,
+          mirror_urls: mirrorUrls.length > 0 ? mirrorUrls : undefined,
+          ytdlp_format: activeMediaProbe
+            ? selectedMediaFormat || "bestvideo+bestaudio/best"
+            : null,
         };
       });
 
@@ -156,6 +219,13 @@ export function AddDownloadDialog() {
     }
   };
 
+  const totalNeeded = probeResults.reduce(
+    (sum, r) => sum + (r.info?.size ?? 0),
+    0,
+  );
+  const lowSpace =
+    diskInfo !== null && totalNeeded > 0 && totalNeeded > diskInfo.available_bytes;
+
   return (
     <div
       className="modal-backdrop"
@@ -165,15 +235,20 @@ export function AddDownloadDialog() {
       onClick={closeAddDialog}
     >
       <form
-        className="modal"
+        className="modal add-modal"
         onClick={(e) => e.stopPropagation()}
         onSubmit={(e) => void handleSubmit(e)}
       >
         <div className="modal-header">
-          <h2 id="add-download-title">Add Download</h2>
+          <div className="modal-title-group">
+            <h2 id="add-download-title">Add download</h2>
+            <span className="modal-subtitle">
+              HTTP, magnet, .torrent, or media URL
+            </span>
+          </div>
           <button
             type="button"
-            className="btn btn-ghost"
+            className="btn-icon-quiet"
             onClick={closeAddDialog}
             aria-label="Close dialog"
           >
@@ -181,41 +256,33 @@ export function AddDownloadDialog() {
           </button>
         </div>
 
-        <div className="modal-body">
+        <div className="modal-body add-modal-body">
           {formError && <div className="detail-error">{formError}</div>}
 
-          <div className="form-field">
-            <label htmlFor="add-urls">
-              URLs (one per line) — HTTP, magnet, or .torrent file
+          <div className="add-source-block">
+            <label className="sr-label" htmlFor="add-urls">
+              URLs (one per line)
             </label>
             <textarea
               id="add-urls"
-              rows={4}
-              placeholder="https://example.com/file.tar.xz, magnet:?..., or click Choose .torrent file"
+              className="add-url-input mono"
+              rows={3}
+              placeholder="Paste one or more URLs, magnet links, or import a .torrent file"
               value={urlsText}
               onChange={(e) => setUrlsText(e.target.value)}
               autoFocus
             />
-            <div
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                fontSize: 12,
-                color: "var(--text-secondary)",
-              }}
-            >
-              <span>
+            <div className="add-source-bar">
+              <span className="add-source-count mono">
                 {parsed.valid.length} valid URL{parsed.valid.length === 1 ? "" : "s"}
                 {parsed.invalid.length > 0
                   ? `, ${parsed.invalid.length} ignored`
                   : ""}
               </span>
-              <div style={{ display: "flex", gap: 6 }}>
+              <div className="add-source-actions">
                 <button
                   type="button"
-                  className="btn"
+                  className="btn btn-compact"
                   onClick={() => void handlePickTorrents()}
                 >
                   <FileUp size={12} aria-hidden="true" />
@@ -223,16 +290,70 @@ export function AddDownloadDialog() {
                 </button>
                 <button
                   type="button"
-                  className="btn"
+                  className="btn btn-compact"
                   disabled={probing || parsed.valid.length === 0}
                   onClick={() => void handleProbe()}
                 >
                   <RefreshCw size={12} aria-hidden="true" />
                   {probing ? "Probing..." : "Probe URLs"}
                 </button>
+                {singleHttpUrl && (
+                  <button
+                    type="button"
+                    className="btn btn-compact"
+                    disabled={probingMedia}
+                    onClick={() => void handleProbeMedia()}
+                  >
+                    <Film size={12} aria-hidden="true" />
+                    {probingMedia ? "Probing..." : "Probe media (yt-dlp)"}
+                  </button>
+                )}
               </div>
             </div>
           </div>
+
+          {mediaProbe && singleHttpUrl && mediaProbe.url === singleHttpUrl && (
+            <div className="media-probe-box" aria-label="Probed media formats">
+              <div className="media-probe-head">
+                <div className="media-probe-meta">
+                  <div className="media-probe-title" title={mediaProbe.title}>
+                    {mediaProbe.title}
+                  </div>
+                  <div className="media-probe-sub">
+                    {mediaProbe.uploader ?? "External media via yt-dlp"}
+                    {mediaProbe.duration_secs !== null
+                      ? ` (${formatDuration(mediaProbe.duration_secs)})`
+                      : ""}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-compact"
+                  onClick={() => {
+                    setMediaProbe(null);
+                    setSelectedMediaFormat("");
+                  }}
+                >
+                  Direct HTTP
+                </button>
+              </div>
+              <div className="form-field">
+                <label htmlFor="add-media-format">Media quality format</label>
+                <select
+                  id="add-media-format"
+                  value={selectedMediaFormat}
+                  onChange={(e) => setSelectedMediaFormat(e.target.value)}
+                >
+                  {mediaProbe.formats.map((fmt) => (
+                    <option key={fmt.format_id} value={fmt.format_id}>
+                      {fmt.label}
+                      {fmt.filesize ? ` (${formatBytes(fmt.filesize)})` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
 
           {probeResults.length > 0 && (
             <table className="probe-table" aria-label="Probed URL metadata">
@@ -254,9 +375,7 @@ export function AddDownloadDialog() {
                     </td>
                     <td>
                       {item.error ? (
-                        <span style={{ color: "var(--status-err)" }}>
-                          {item.error}
-                        </span>
+                        <span className="text-err">{item.error}</span>
                       ) : item.info?.resumable ? (
                         "Yes"
                       ) : (
@@ -269,135 +388,177 @@ export function AddDownloadDialog() {
             </table>
           )}
 
-          <div className="form-field">
-            <label htmlFor="add-folder">Save folder</label>
-            <div className="input-with-btn">
-              <input
-                id="add-folder"
-                type="text"
-                placeholder="Use category default folder"
-                value={folder}
-                onChange={(e) => setFolder(e.target.value)}
-              />
-              <button type="button" className="btn" onClick={() => void handleBrowse()}>
-                <FolderOpen size={13} aria-hidden="true" />
-                Browse
-              </button>
+          <div className="add-section">
+            <div className="form-field">
+              <div className="field-label-row">
+                <label htmlFor="add-folder">Save folder</label>
+                {diskInfo && (
+                  <span className={`disk-preflight-inline mono ${lowSpace ? "warn" : ""}`}>
+                    {lowSpace
+                      ? `Need ${formatBytes(totalNeeded)}, ${formatBytes(diskInfo.available_bytes)} free`
+                      : `${formatBytes(diskInfo.available_bytes)} free`}
+                  </span>
+                )}
+              </div>
+              <div className="input-with-btn">
+                <input
+                  id="add-folder"
+                  type="text"
+                  placeholder="Default folder (auto by type, torrents in Downloads/Torrents)"
+                  value={folder}
+                  onChange={(e) => setFolder(e.target.value)}
+                />
+                <button type="button" className="btn" onClick={() => void handleBrowse()}>
+                  <FolderOpen size={13} aria-hidden="true" />
+                  Browse
+                </button>
+              </div>
             </div>
-            {diskInfo && (() => {
-              const totalNeeded = probeResults.reduce(
-                (sum, r) => sum + (r.info?.size ?? 0),
-                0,
-              );
-              const lowSpace =
-                totalNeeded > 0 && totalNeeded > diskInfo.available_bytes;
-              return (
-                <div
-                  className={`disk-preflight mono ${lowSpace ? "warn" : ""}`}
+
+            <div className="form-row-3">
+              <div className="form-field">
+                <label htmlFor="add-queue">Queue</label>
+                <select
+                  id="add-queue"
+                  value={queueId}
+                  onChange={(e) => setQueueId(e.target.value)}
                 >
-                  {lowSpace
-                    ? `Insufficient disk space: need ${formatBytes(totalNeeded)}, only ${formatBytes(diskInfo.available_bytes)} free on destination drive`
-                    : `${formatBytes(diskInfo.available_bytes)} free on destination drive`}
+                  {queues.map((q) => (
+                    <option key={q.id} value={q.id}>
+                      {q.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="add-category">Category</label>
+                <select
+                  id="add-category"
+                  value={category}
+                  onChange={(e) => setCategory(e.target.value as Category | "auto")}
+                >
+                  <option value="auto">Auto-detect</option>
+                  {ALL_CATEGORIES.map((c) => (
+                    <option key={c} value={c}>
+                      {CATEGORY_LABELS[c]}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="form-field">
+                <label htmlFor="add-connections">Connections</label>
+                <input
+                  id="add-connections"
+                  type="number"
+                  min={1}
+                  max={32}
+                  value={connections}
+                  onChange={(e) => setConnections(Number(e.target.value))}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="add-advanced">
+            <button
+              type="button"
+              className="add-advanced-toggle"
+              aria-expanded={advancedOpen}
+              onClick={() => setAdvancedOpen((prev) => !prev)}
+            >
+              <span className="add-advanced-left">
+                <ChevronRight
+                  size={14}
+                  className={`add-advanced-chevron ${advancedOpen ? "open" : ""}`}
+                  aria-hidden="true"
+                />
+                <span>Advanced options</span>
+              </span>
+              <span className="add-advanced-hint">
+                {advancedCount > 0
+                  ? `${advancedCount} configured`
+                  : "Mirrors, headers, checksum"}
+              </span>
+            </button>
+
+            {advancedOpen && (
+              <div className="add-advanced-panel">
+                {singleHttpUrl && !(mediaProbe && mediaProbe.url === singleHttpUrl) && (
+                  <div className="form-field">
+                    <label htmlFor="add-mirrors">
+                      Optional alternate mirror URLs (one per line)
+                    </label>
+                    <textarea
+                      id="add-mirrors"
+                      className="mono"
+                      rows={2}
+                      placeholder="https://mirror2.example.com/file.tar.xz"
+                      value={mirrorsText}
+                      onChange={(e) => setMirrorsText(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <div className="form-field">
+                  <label htmlFor="add-headers">
+                    Optional HTTP headers (Name: Value per line)
+                  </label>
+                  <textarea
+                    id="add-headers"
+                    className="mono"
+                    rows={2}
+                    placeholder="Authorization: Bearer token"
+                    value={headersText}
+                    onChange={(e) => setHeadersText(e.target.value)}
+                  />
                 </div>
-              );
-            })()}
+
+                <div className="form-field">
+                  <label htmlFor="add-checksum">
+                    Optional checksum (sha256:hex, sha1:hex, or md5:hex)
+                  </label>
+                  <input
+                    id="add-checksum"
+                    className="mono"
+                    type="text"
+                    placeholder="sha256:..."
+                    disabled={parsed.valid.length > 1}
+                    value={checksum}
+                    onChange={(e) => setChecksum(e.target.value)}
+                  />
+                </div>
+              </div>
+            )}
           </div>
+        </div>
 
-          <div className="form-row-3">
-            <div className="form-field">
-              <label htmlFor="add-queue">Queue</label>
-              <select
-                id="add-queue"
-                value={queueId}
-                onChange={(e) => setQueueId(e.target.value)}
-              >
-                {queues.map((q) => (
-                  <option key={q.id} value={q.id}>
-                    {q.name}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="add-category">Category</label>
-              <select
-                id="add-category"
-                value={category}
-                onChange={(e) => setCategory(e.target.value as Category | "auto")}
-              >
-                <option value="auto">Auto-detect</option>
-                {ALL_CATEGORIES.map((c) => (
-                  <option key={c} value={c}>
-                    {CATEGORY_LABELS[c]}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="form-field">
-              <label htmlFor="add-connections">Connections (1-32)</label>
-              <input
-                id="add-connections"
-                type="number"
-                min={1}
-                max={32}
-                value={connections}
-                onChange={(e) => setConnections(Number(e.target.value))}
-              />
-            </div>
-          </div>
-
-          <div className="form-field">
-            <label htmlFor="add-headers">Optional HTTP headers (Name: Value per line)</label>
-            <textarea
-              id="add-headers"
-              rows={2}
-              placeholder="Authorization: Bearer token"
-              value={headersText}
-              onChange={(e) => setHeadersText(e.target.value)}
-            />
-          </div>
-
-          <div className="form-field">
-            <label htmlFor="add-checksum">
-              Optional checksum (sha256:hex, sha1:hex, or md5:hex)
-            </label>
-            <input
-              id="add-checksum"
-              type="text"
-              placeholder="sha256:..."
-              disabled={parsed.valid.length > 1}
-              value={checksum}
-              onChange={(e) => setChecksum(e.target.value)}
-            />
-          </div>
-
-          <label className="checkbox-row">
+        <div className="modal-footer add-modal-footer">
+          <label className="checkbox-row add-paused-toggle">
             <input
               type="checkbox"
               checked={startPaused}
               onChange={(e) => setStartPaused(e.target.checked)}
             />
-            <span>Add paused (do not start immediately)</span>
+            <span>Add paused</span>
           </label>
-        </div>
-
-        <div className="modal-footer">
-          <button type="button" className="btn" onClick={closeAddDialog}>
-            Cancel
-          </button>
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={submitting || parsed.valid.length === 0}
-          >
-            {submitting
-              ? "Adding..."
-              : startPaused
-                ? "Add Paused"
-                : "Start Download"}
-          </button>
+          <div className="modal-footer-actions">
+            <button type="button" className="btn" onClick={closeAddDialog}>
+              Cancel
+            </button>
+            <button
+              type="submit"
+              className="btn btn-primary"
+              disabled={submitting || parsed.valid.length === 0}
+            >
+              {submitting
+                ? "Adding..."
+                : startPaused
+                  ? "Add paused"
+                  : "Start download"}
+            </button>
+          </div>
         </div>
       </form>
     </div>

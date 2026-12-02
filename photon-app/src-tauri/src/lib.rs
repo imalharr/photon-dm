@@ -343,6 +343,9 @@ pub fn run(initial_urls: Vec<String>) {
             commands::read_urls_from_file,
             commands::check_disk_space,
             commands::stream_torrent_video,
+            commands::get_bandwidth_yield_status,
+            commands::detect_ytdlp,
+            commands::probe_media_url,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

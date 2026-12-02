@@ -1,28 +1,6 @@
 import { useAppStore } from "../store/useAppStore";
-import { ALL_CATEGORIES, CATEGORY_LABELS, type DownloadRecord } from "../types";
-
-function matchesStatusBucket(
-  dl: DownloadRecord,
-  bucket: "all" | "downloading" | "queued" | "completed" | "failed",
-): boolean {
-  switch (bucket) {
-    case "all":
-      return true;
-    case "downloading":
-      return dl.status === "downloading" || dl.status === "probing";
-    case "queued":
-      return dl.status === "queued" || dl.status === "paused";
-    case "completed":
-      return dl.status === "completed" || dl.status === "verified";
-    case "failed":
-      return (
-        dl.status === "failed" ||
-        dl.status === "checksum_mismatch" ||
-        dl.status === "auth_required" ||
-        dl.status === "cancelled"
-      );
-  }
-}
+import { ALL_CATEGORIES, CATEGORY_LABELS } from "../types";
+import { isDefaultFilter, matchesStatusBucket } from "../utils/filters";
 
 export function Sidebar() {
   const downloads = useAppStore((s) => s.downloads);
@@ -63,6 +41,19 @@ export function Sidebar() {
         aria-label="Filters"
         aria-hidden={!sidebarOpen}
       >
+        <div className="drawer-header-row">
+          <span className="drawer-label">Filters</span>
+          {!isDefaultFilter(filter) && (
+            <button
+              type="button"
+              className="drawer-clear-btn"
+              onClick={() => setFilter({ kind: "status", value: "all" })}
+            >
+              Clear
+            </button>
+          )}
+        </div>
+
         <div className="drawer-group">
           {statusItems.map((item) => {
             const count = downloads.filter((d) =>

@@ -185,6 +185,12 @@ impl TorrentEngine {
         }
     }
 
+    /// Returns the default base directory used for BitTorrent downloads (`<downloads_dir>/Torrents`).
+    #[must_use]
+    pub fn default_dir(&self) -> &Path {
+        &self.default_dir
+    }
+
     /// Updates the global BitTorrent download speed cap (`0` = unlimited).
     /// Takes effect immediately on an active session and is persisted for lazy startup.
     pub fn set_global_speed_limit(&self, bytes_per_sec: u64) {
@@ -281,10 +287,19 @@ impl TorrentEngine {
             AddTorrent::from_url(source.trim())
         };
 
+        // When saving to the default Torrents directory, leave `output_folder` unset so
+        // `librqbit` automatically creates `<default_dir>/<torrent name>` for multi-file
+        // torrents while keeping single-file torrents directly inside `<default_dir>`.
+        let output_folder = if output_dir == self.default_dir {
+            None
+        } else {
+            Some(output_dir.to_string_lossy().into_owned())
+        };
+
         let opts = AddTorrentOptions {
             overwrite: true,
             paused: false,
-            output_folder: Some(output_dir.to_string_lossy().into_owned()),
+            output_folder,
             ..Default::default()
         };
 

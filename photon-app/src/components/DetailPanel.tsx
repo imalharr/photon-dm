@@ -1,8 +1,10 @@
+import { useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
 import type { SegmentSnapshot } from "../types";
 import {
+  canStreamTorrentVideo,
   displayName,
   formatBytes,
   formatSpeed,
@@ -11,6 +13,48 @@ import {
   progressPercent,
   statusLabel,
 } from "../utils/format";
+
+const TRAY_HEIGHT_STORAGE_KEY = "photon.consoleHeight";
+const DEFAULT_TRAY_HEIGHT = 272;
+const MIN_TRAY_HEIGHT = 180;
+const MAX_TRAY_HEIGHT = 520;
+
+function readInitialTrayHeight(): number {
+  try {
+    const raw = window.localStorage.getItem(TRAY_HEIGHT_STORAGE_KEY);
+    if (raw !== null) {
+      const parsed = Number(raw);
+      if (Number.isFinite(parsed)) {
+        return Math.max(MIN_TRAY_HEIGHT, Math.min(MAX_TRAY_HEIGHT, Math.round(parsed)));
+      }
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+  return DEFAULT_TRAY_HEIGHT;
+}
+
+function saveTrayHeight(height: number): void {
+  try {
+    window.localStorage.setItem(TRAY_HEIGHT_STORAGE_KEY, String(height));
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
+function getMaxTrayHeight(): number {
+  if (
+    typeof window === "undefined" ||
+    !Number.isFinite(window.innerHeight) ||
+    window.innerHeight <= 0
+  ) {
+    return MAX_TRAY_HEIGHT;
+  }
+  return Math.max(
+    MIN_TRAY_HEIGHT,
+    Math.min(MAX_TRAY_HEIGHT, Math.floor(window.innerHeight * 0.65)),
+  );
+}
 
 const SPEED_PRESETS: { label: string; bytesPerSec: number }[] = [
   { label: "Unlimited", bytesPerSec: 0 },
@@ -24,18 +68,91 @@ const SPEED_PRESETS: { label: string; bytesPerSec: number }[] = [
 ];
 
 function SpeedCurve({ samples }: { samples: number[] }) {
+  const gradId = useId();
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const width = 540;
   const height = 112;
   const pad = 6;
 
   if (samples.length < 2) {
     return (
+      <div className="speed-curve-wrap">
+        <svg
+          className="tray-svg"
+          viewBox={`0 0 ${width} ${height}`}
+          preserveAspectRatio="none"
+          aria-label="Live speed graph"
+        >
+          <line
+            x1={0}
+            y1={height - 1}
+            x2={width}
+            y2={height - 1}
+            stroke="var(--border-subtle)"
+            strokeWidth="1"
+          />
+        </svg>
+      </div>
+    );
+  }
+
+  const maxVal = Math.max(1, ...samples);
+  const stepX = width / (samples.length - 1);
+  const coords = samples.map((v, i) => {
+    const safeV = Number.isFinite(v) && v > 0 ? v : 0;
+    const x = i * stepX;
+    const y = height - pad - (safeV / maxVal) * (height - pad * 2);
+    return { x, y, v: safeV };
+  });
+  const points = coords.map((c) => `${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(" ");
+  const first = coords[0]!;
+  const last = coords[coords.length - 1]!;
+  const baselineY = height - 1;
+  const areaPath = [
+    `M ${first.x.toFixed(1)} ${baselineY}`,
+    ...coords.map((c) => `L ${c.x.toFixed(1)} ${c.y.toFixed(1)}`),
+    `L ${last.x.toFixed(1)} ${baselineY}`,
+    "Z",
+  ].join(" ");
+
+  const activeHoverIndex =
+    hoverIndex !== null && hoverIndex >= 0 && hoverIndex < coords.length
+      ? hoverIndex
+      : null;
+  const hovered = activeHoverIndex !== null ? coords[activeHoverIndex] : null;
+
+  const updateHoverFromClientX = (clientX: number) => {
+    const el = wrapRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const idx = Math.round(ratio * (samples.length - 1));
+    setHoverIndex(idx);
+  };
+
+  return (
+    <div
+      ref={wrapRef}
+      className="speed-curve-wrap"
+      onMouseMove={(e) => updateHoverFromClientX(e.clientX)}
+      onPointerMove={(e) => updateHoverFromClientX(e.clientX)}
+      onMouseLeave={() => setHoverIndex(null)}
+      onPointerLeave={() => setHoverIndex(null)}
+    >
       <svg
         className="tray-svg"
         viewBox={`0 0 ${width} ${height}`}
         preserveAspectRatio="none"
         aria-label="Live speed graph"
       >
+        <defs>
+          <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="var(--accent)" stopOpacity={0.24} />
+            <stop offset="100%" stopColor="var(--accent)" stopOpacity={0} />
+          </linearGradient>
+        </defs>
         <line
           x1={0}
           y1={height - 1}
@@ -44,53 +161,73 @@ function SpeedCurve({ samples }: { samples: number[] }) {
           stroke="var(--border-subtle)"
           strokeWidth="1"
         />
+        <line
+          x1={0}
+          y1={Math.round(height / 2)}
+          x2={width}
+          y2={Math.round(height / 2)}
+          stroke="var(--border-subtle)"
+          strokeWidth="1"
+          strokeDasharray="3 4"
+        />
+        <path d={areaPath} fill={`url(#${gradId})`} />
+        <polyline
+          fill="none"
+          stroke="var(--accent)"
+          strokeWidth="1.8"
+          strokeLinejoin="round"
+          strokeLinecap="round"
+          points={points}
+        />
+        {hovered && (
+          <line
+            x1={hovered.x}
+            y1={0}
+            x2={hovered.x}
+            y2={baselineY}
+            stroke="var(--text-muted)"
+            strokeWidth="1"
+            strokeDasharray="2 2"
+          />
+        )}
       </svg>
-    );
-  }
 
-  const maxVal = Math.max(1, ...samples);
-  const stepX = width / (samples.length - 1);
-  const points = samples
-    .map((v, i) => {
-      const x = i * stepX;
-      const y = height - pad - (v / maxVal) * (height - pad * 2);
-      return `${x.toFixed(1)},${y.toFixed(1)}`;
-    })
-    .join(" ");
+      <span
+        className="speed-curve-dot"
+        aria-hidden="true"
+        style={{
+          left: `${(last.x / width) * 100}%`,
+          top: `${(last.y / height) * 100}%`,
+        }}
+      />
 
-  return (
-    <svg
-      className="tray-svg"
-      viewBox={`0 0 ${width} ${height}`}
-      preserveAspectRatio="none"
-      aria-label="Live speed graph"
-    >
-      <line
-        x1={0}
-        y1={height - 1}
-        x2={width}
-        y2={height - 1}
-        stroke="var(--border-subtle)"
-        strokeWidth="1"
-      />
-      <line
-        x1={0}
-        y1={Math.round(height / 2)}
-        x2={width}
-        y2={Math.round(height / 2)}
-        stroke="var(--border-subtle)"
-        strokeWidth="1"
-        strokeDasharray="3 4"
-      />
-      <polyline
-        fill="none"
-        stroke="var(--accent)"
-        strokeWidth="1.8"
-        strokeLinejoin="round"
-        strokeLinecap="round"
-        points={points}
-      />
-    </svg>
+      {hovered && activeHoverIndex !== null && (
+        <>
+          <span
+            className="speed-curve-hover-dot"
+            aria-hidden="true"
+            style={{
+              left: `${(hovered.x / width) * 100}%`,
+              top: `${(hovered.y / height) * 100}%`,
+            }}
+          />
+          <div
+            className="speed-curve-tooltip mono"
+            data-testid="speed-hover-readout"
+            style={{
+              left: `${Math.max(12, Math.min(88, (hovered.x / width) * 100))}%`,
+            }}
+          >
+            <span>{hovered.v > 0 ? formatSpeed(hovered.v) : "0 B/s"}</span>
+            <span>
+              {activeHoverIndex === samples.length - 1
+                ? "now"
+                : `${samples.length - 1 - activeHoverIndex}s ago`}
+            </span>
+          </div>
+        </>
+      )}
+    </div>
   );
 }
 
@@ -132,7 +269,7 @@ function SegmentedStatusBar({
             >
               <i
                 className={isOk ? "ok" : isErr ? "err" : ""}
-                style={{ width: `${pct}%` }}
+                style={{ transform: `scaleX(${pct / 100})` }}
               />
             </div>
           );
@@ -151,7 +288,7 @@ function SegmentedStatusBar({
           <div key={i} className="seg-cell">
             <i
               className={isOk ? "ok" : isErr ? "err" : ""}
-              style={{ width: `${slotFill}%` }}
+              style={{ transform: `scaleX(${slotFill / 100})` }}
             />
           </div>
         );
@@ -166,10 +303,76 @@ export function DetailPanel() {
   const metricsById = useAppStore((s) => s.metricsById);
   const queues = useAppStore((s) => s.queues);
   const settings = useAppStore((s) => s.settings);
+  const bandwidthYield = useAppStore((s) => s.bandwidthYield);
   const consoleCollapsed = useAppStore((s) => s.consoleCollapsed);
   const toggleConsole = useAppStore((s) => s.toggleConsole);
   const setSettings = useAppStore((s) => s.setSettings);
   const setErrorBanner = useAppStore((s) => s.setErrorBanner);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [trayHeight, setTrayHeight] = useState<number>(() => readInitialTrayHeight());
+  const trayHeightRef = useRef(trayHeight);
+  trayHeightRef.current = trayHeight;
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (typeof e.button === "number" && e.button !== 0) return;
+    e.preventDefault();
+    dragCleanupRef.current?.();
+
+    const startY = e.clientY;
+    const startHeight = trayHeightRef.current;
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = startY - moveEvent.clientY;
+      const next = Math.max(
+        MIN_TRAY_HEIGHT,
+        Math.min(getMaxTrayHeight(), Math.round(startHeight + delta)),
+      );
+      trayHeightRef.current = next;
+      setTrayHeight(next);
+    };
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      dragCleanupRef.current = null;
+    };
+
+    const onEnd = () => {
+      cleanup();
+      saveTrayHeight(trayHeightRef.current);
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+  };
+
+  const handleResizeKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      const next = Math.min(getMaxTrayHeight(), trayHeightRef.current + 16);
+      trayHeightRef.current = next;
+      setTrayHeight(next);
+      saveTrayHeight(next);
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      const next = Math.max(MIN_TRAY_HEIGHT, trayHeightRef.current - 16);
+      trayHeightRef.current = next;
+      setTrayHeight(next);
+      saveTrayHeight(next);
+    }
+  };
 
   const selectedId = selectedIds.length === 1 ? selectedIds[0] : null;
   const dl = selectedId ? downloads.find((d) => d.id === selectedId) : undefined;
@@ -208,6 +411,20 @@ export function DetailPanel() {
           <span className="mono">
             {totalSpeed > 0 ? formatSpeed(totalSpeed) : "Idle"}
           </span>
+          {bandwidthYield?.active && (
+            <span
+              className="yield-indicator"
+              title={`Bandwidth yield active because ${bandwidthYield.trigger?.process_name ?? "foreground activity"} is running`}
+            >
+              <span>Yield active</span>
+              <span className="mono">
+                {formatSpeed(bandwidthYield.effective_limit_bps)}
+              </span>
+              {bandwidthYield.trigger && (
+                <span className="yield-proc">{bandwidthYield.trigger.process_name}</span>
+              )}
+            </span>
+          )}
           {dl && (
             <button
               type="button"
@@ -263,13 +480,37 @@ export function DetailPanel() {
   const copyUrl = async () => {
     try {
       await navigator.clipboard.writeText(dl.url);
-    } catch {
-      // Ignore in headless environments
+      pushToast({ kind: "success", message: "Link copied to clipboard" });
+    } catch (err) {
+      pushToast({
+        kind: "error",
+        message:
+          err instanceof Error ? err.message : "Failed to copy link to clipboard",
+      });
     }
   };
 
   return (
-    <footer className="console-tray" aria-label="Download inspector">
+    <footer
+      className="console-tray"
+      aria-label="Download inspector"
+      style={{ height: `${trayHeight}px` }}
+    >
+      <div
+        className="tray-resize-handle"
+        role="separator"
+        aria-orientation="horizontal"
+        aria-label="Resize console tray"
+        aria-valuemin={MIN_TRAY_HEIGHT}
+        aria-valuemax={MAX_TRAY_HEIGHT}
+        aria-valuenow={trayHeight}
+        tabIndex={0}
+        onPointerDown={handleResizePointerDown}
+        onKeyDown={handleResizeKeyDown}
+      >
+        <span className="tray-resize-grip" aria-hidden="true" />
+      </div>
+
       <div className="tray-left">
         <div className="tray-title-row">
           <h2 className="tray-title" title={displayName(dl)}>
@@ -310,11 +551,30 @@ export function DetailPanel() {
           <dd className="mono">
             {dl.checksum_actual ?? dl.checksum_expected ?? "None set"}
           </dd>
+
+          {dl.mirror_urls && dl.mirror_urls.length > 0 && (
+            <>
+              <dt>Mirrors</dt>
+              <dd className="mono" title={dl.mirror_urls.join("\n")}>
+                {dl.mirror_urls.length} alternate{" "}
+                {dl.mirror_urls.length === 1 ? "mirror" : "mirrors"}
+              </dd>
+            </>
+          )}
+
+          {dl.ytdlp_format && (
+            <>
+              <dt>Media</dt>
+              <dd className="mono" title={dl.ytdlp_format}>
+                yt-dlp ({dl.ytdlp_format})
+              </dd>
+            </>
+          )}
         </dl>
       </div>
 
       <div className="tray-center">
-        <div>
+        <div className="tray-graph-box">
           <div className="tray-graph-head">
             <span>Speed, last 60 seconds</span>
             <span className="tray-graph-peak mono">
@@ -386,7 +646,7 @@ export function DetailPanel() {
               Open file
             </button>
           )}
-          {torrent && (dl.status === "downloading" || dl.status === "completed") && (
+          {canStreamTorrentVideo(dl) && (
             <button
               type="button"
               className="btn"
@@ -414,6 +674,21 @@ export function DetailPanel() {
             </button>
           </div>
         </div>
+
+        {bandwidthYield?.active && (
+          <div
+            className="yield-indicator yield-indicator-block"
+            title={`Saved speed cap (${bandwidthYield.saved_limit_bps > 0 ? formatSpeed(bandwidthYield.saved_limit_bps) : "unlimited"}) will restore automatically`}
+          >
+            <span>Yield active</span>
+            <span className="mono">
+              {formatSpeed(bandwidthYield.effective_limit_bps)}
+            </span>
+            {bandwidthYield.trigger && (
+              <span className="yield-proc">{bandwidthYield.trigger.process_name}</span>
+            )}
+          </div>
+        )}
 
         <label className="tray-cap">
           <span>Speed cap</span>

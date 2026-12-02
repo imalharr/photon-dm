@@ -2,6 +2,23 @@
 
 All notable changes to Photon are documented in this file.
 
+## [0.3.0] - 2026-12-03
+
+### Added
+- **Multi-Mirror Racing**: `MirrorPool` with EMA throughput scoring, automatic segment failover, and automatic dropping of failing mirrors, with SQLite persistence and alternate mirror URLs in the Add Download dialog.
+- **Gaming / Call Bandwidth Yield**: automatic ephemeral speed-cap reduction on Linux when a game (including Proton/Wine) or active voice call is detected, restoring your saved global speed cap automatically when the session ends.
+- **yt-dlp Media Probing & Downloads**: probe video/audio formats and stream structured progress directly into Photon's unified Downloads ledger, with binary detection in Settings.
+- **Torrent Folder Structure**: torrents now default to `Downloads/Torrents/` (with per-torrent subfolders for multi-file torrents) synced back into SQLite for Save to / Open folder.
+- **Inline Row Quick Actions & Active Filter Chip**: hover/focus-revealed `Pause/Resume`, `Open folder`, and `Remove` buttons on download rows, plus an active filter chip with one-click clear in the toolbar when the sidebar is closed.
+- **Desktop Keyboard Shortcuts & Search Clear**: `/` or `Ctrl/Cmd+F` to focus search, `×` clear button and `Escape` clear/blur, `Ctrl/Cmd+N` to open Add Download, and `Space` to pause/resume selected downloads.
+- **Bottom-Right Toast Notification Stack**: non-layout-shifting toast stack for confirmations and errors.
+- **Resizable Bottom Console & Upgraded Speed Graph**: top-edge drag handle (`180px`–`520px`, persisted in `localStorage`) and a gradient-filled `SpeedCurve` with leading-edge dot and hover speed readout.
+
+### Changed
+- **Instant Auto-Save Settings & Queue Manager**: centered layouts, custom `<ToggleSwitch>` controls, grouped Behavior & Tray settings, collapsible Category folders, human speed unit selectors (`KiB/s` / `MiB/s`) with presets, and live schedule status badges.
+- **Dark Architectural Block Curtain Transitions & Responsive Breakpoints**: two-phase cover -> swap -> reveal panel transitions (`prefers-reduced-motion` compliant), GPU-composited progress bars, custom thin scrollbars, and responsive breakpoints (`1020px`, `820px`, `580px`).
+- **Video-Only Stream Button**: `Stream video` now appears only for video torrents.
+
 ## [0.2.1] - 2026-12-02
 
 ### Fixed

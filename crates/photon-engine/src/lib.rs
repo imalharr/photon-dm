@@ -21,6 +21,7 @@ pub(crate) mod coordinator;
 pub mod error;
 pub mod host_limits;
 pub mod limiter;
+pub(crate) mod mirrors;
 pub mod plan;
 pub mod probe;
 pub mod progress;
@@ -55,6 +56,7 @@ pub use crate::sidecar::{
 
 use crate::coordinator::SegmentCoordinator;
 use crate::limiter::CompositeLimiter;
+use crate::mirrors::MirrorPool;
 use crate::plan::build_plan;
 use crate::probe::{part_path, probe_url, resolve_unique_path};
 use crate::progress::ProgressTracker;
@@ -146,6 +148,8 @@ pub struct DownloadOptions {
     pub queue_limiter: Option<SpeedLimiter>,
     /// Override max concurrent connections for this download (clamped to `1..=32`).
     pub max_connections: Option<usize>,
+    /// Optional alternate mirror URLs serving the same file for multi-mirror racing and failover.
+    pub mirror_urls: Vec<String>,
 }
 
 fn build_http_client(
@@ -357,6 +361,7 @@ impl Downloader {
 
         let host_limits = self.host_limits.clone();
         let filename_override = options.filename_override;
+        let mirror_urls = options.mirror_urls;
 
         let join_handle = tokio::spawn(async move {
             let client = match client_res {
@@ -370,6 +375,7 @@ impl Downloader {
                 client,
                 config,
                 raw_url,
+                mirror_urls,
                 filename_override,
                 tracker,
                 host_limits,
@@ -448,6 +454,7 @@ impl Downloader {
         };
 
         let host_limits = self.host_limits.clone();
+        let mirror_urls = options.mirror_urls;
 
         let join_handle = tokio::spawn(async move {
             let client = match client_res {
@@ -461,6 +468,7 @@ impl Downloader {
                 client,
                 config,
                 part_file,
+                mirror_urls,
                 tracker,
                 host_limits,
                 limiter,
@@ -585,11 +593,140 @@ enum TransferOutcome {
     RestartRequired { reason: String },
 }
 
+async fn probe_with_mirrors(
+    client: &Client,
+    primary_url: &Url,
+    raw_mirrors: &[String],
+    ctrl_rx: &mut watch::Receiver<ControlSignal>,
+) -> Result<(ProbeResult, MirrorPool, Vec<String>), DownloadError> {
+    let mut parsed_mirrors: Vec<Url> = Vec::new();
+    for raw in raw_mirrors {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match parse_http_url(trimmed) {
+            Ok(u) if u.as_str() != primary_url.as_str() => {
+                if !parsed_mirrors.iter().any(|m| m.as_str() == u.as_str()) {
+                    parsed_mirrors.push(u);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                warn!(mirror = %trimmed, error = %err, "ignoring invalid mirror URL");
+            }
+        }
+    }
+
+    // Probe primary first; if it fails and mirrors exist, fail over to the first working mirror.
+    let (primary_probe, remaining_mirrors) = match probe_url(client, primary_url, ctrl_rx).await {
+        Ok(probe) => (probe, parsed_mirrors),
+        Err(primary_err) => {
+            if parsed_mirrors.is_empty()
+                || matches!(
+                    primary_err,
+                    DownloadError::Paused | DownloadError::Cancelled
+                )
+            {
+                return Err(primary_err);
+            }
+            warn!(
+                url = %primary_url,
+                error = %primary_err,
+                mirrors = parsed_mirrors.len(),
+                "primary URL probe failed; failing over to alternate mirrors"
+            );
+            let mut chosen: Option<(ProbeResult, usize)> = None;
+            for (idx, candidate) in parsed_mirrors.iter().enumerate() {
+                match probe_url(client, candidate, ctrl_rx).await {
+                    Ok(probe) => {
+                        chosen = Some((probe, idx));
+                        break;
+                    }
+                    Err(err) if matches!(err, DownloadError::Paused | DownloadError::Cancelled) => {
+                        return Err(err);
+                    }
+                    Err(err) => {
+                        warn!(mirror = %candidate, error = %err, "alternate mirror probe failed");
+                    }
+                }
+            }
+            let Some((probe, chosen_idx)) = chosen else {
+                return Err(primary_err);
+            };
+            let rest = parsed_mirrors
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, u)| (i != chosen_idx).then_some(u))
+                .collect();
+            (probe, rest)
+        }
+    };
+
+    if remaining_mirrors.is_empty() {
+        let pool = MirrorPool::single(primary_probe.final_url.clone());
+        return Ok((primary_probe, pool, Vec::new()));
+    }
+
+    // Probe alternate mirrors concurrently and keep only compatible mirrors.
+    let futs = remaining_mirrors.into_iter().map(|mirror_url| {
+        let c = client.clone();
+        let mut rx = ctrl_rx.clone();
+        async move {
+            let res = probe_url(&c, &mirror_url, &mut rx).await;
+            (mirror_url, res)
+        }
+    });
+    let results = futures_util::future::join_all(futs).await;
+
+    let mut validated_urls: Vec<Url> = Vec::new();
+    for (mirror_url, res) in results {
+        match res {
+            Ok(mp) => {
+                if let (Some(expected_len), Some(mirror_len)) =
+                    (primary_probe.content_length, mp.content_length)
+                    && expected_len != mirror_len
+                {
+                    warn!(
+                        mirror = %mirror_url,
+                        expected_len,
+                        mirror_len,
+                        "dropping mirror with mismatched Content-Length"
+                    );
+                    continue;
+                }
+                if primary_probe.accept_ranges && !mp.accept_ranges {
+                    warn!(
+                        mirror = %mirror_url,
+                        "dropping mirror without byte-range support for segmented download"
+                    );
+                    continue;
+                }
+                if mp.final_url.as_str() != primary_probe.final_url.as_str()
+                    && !validated_urls
+                        .iter()
+                        .any(|u| u.as_str() == mp.final_url.as_str())
+                {
+                    validated_urls.push(mp.final_url);
+                }
+            }
+            Err(err) => {
+                warn!(mirror = %mirror_url, error = %err, "dropping unreachable mirror");
+            }
+        }
+    }
+
+    let persisted_mirrors: Vec<String> = validated_urls.iter().map(ToString::to_string).collect();
+    let pool = MirrorPool::new(primary_probe.final_url.clone(), validated_urls);
+    Ok((primary_probe, pool, persisted_mirrors))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_download(
     client: Client,
     config: DownloadConfig,
     raw_url: String,
+    raw_mirrors: Vec<String>,
     filename_override: Option<String>,
     tracker: ProgressTracker,
     host_limits: HostLimitStore,
@@ -604,13 +741,14 @@ async fn run_download(
         }
     };
 
-    let mut probe = match probe_url(&client, &parsed_url, &mut ctrl_rx).await {
-        Ok(probe) => probe,
-        Err(err) => {
-            finish_tracker_for_error(&tracker, &err);
-            return Err(err);
-        }
-    };
+    let (mut probe, mirrors, persisted_mirrors) =
+        match probe_with_mirrors(&client, &parsed_url, &raw_mirrors, &mut ctrl_rx).await {
+            Ok(res) => res,
+            Err(err) => {
+                finish_tracker_for_error(&tracker, &err);
+                return Err(err);
+            }
+        };
 
     if let Some(override_name) = filename_override
         && !override_name.trim().is_empty()
@@ -647,6 +785,8 @@ async fn run_download(
                     config,
                     parsed_url,
                     raw_url,
+                    persisted_mirrors,
+                    mirrors,
                     base_final,
                     base_part,
                     base_sidecar,
@@ -678,6 +818,8 @@ async fn run_download(
                     client,
                     config,
                     raw_url,
+                    persisted_mirrors,
+                    mirrors,
                     probe,
                     base_final,
                     tracker,
@@ -695,6 +837,8 @@ async fn run_download(
         client,
         config,
         raw_url,
+        persisted_mirrors,
+        mirrors,
         probe,
         final_path,
         tracker,
@@ -710,6 +854,7 @@ async fn run_resume(
     client: Client,
     config: DownloadConfig,
     temp_path: PathBuf,
+    raw_mirrors: Vec<String>,
     tracker: ProgressTracker,
     host_limits: HostLimitStore,
     limiter: CompositeLimiter,
@@ -758,13 +903,21 @@ async fn run_resume(
         }
     };
 
-    let probe = match probe_url(&client, &parsed_url, &mut ctrl_rx).await {
-        Ok(probe) => probe,
-        Err(err) => {
-            finish_tracker_for_error(&tracker, &err);
-            return Err(err);
+    let mut merged_mirrors = sidecar.mirror_urls.clone();
+    for m in raw_mirrors {
+        if !merged_mirrors.contains(&m) {
+            merged_mirrors.push(m);
         }
-    };
+    }
+
+    let (probe, mirrors, persisted_mirrors) =
+        match probe_with_mirrors(&client, &parsed_url, &merged_mirrors, &mut ctrl_rx).await {
+            Ok(res) => res,
+            Err(err) => {
+                finish_tracker_for_error(&tracker, &err);
+                return Err(err);
+            }
+        };
 
     tracker.set_probe_meta(probe.final_url.to_string(), probe.content_type.clone());
 
@@ -778,6 +931,8 @@ async fn run_resume(
         config,
         parsed_url,
         raw_url,
+        persisted_mirrors,
+        mirrors,
         final_path,
         temp_path,
         sidecar_file,
@@ -797,6 +952,8 @@ async fn resume_or_restart_at(
     config: DownloadConfig,
     parsed_url: Url,
     raw_url: String,
+    persisted_mirrors: Vec<String>,
+    mirrors: MirrorPool,
     final_path: PathBuf,
     temp_path: PathBuf,
     sidecar_file: PathBuf,
@@ -817,6 +974,8 @@ async fn resume_or_restart_at(
                 client,
                 config,
                 raw_url,
+                persisted_mirrors,
+                mirrors,
                 probe,
                 final_path,
                 tracker,
@@ -840,6 +999,8 @@ async fn resume_or_restart_at(
             client,
             config,
             raw_url,
+            persisted_mirrors,
+            mirrors,
             probe,
             final_path,
             tracker,
@@ -866,6 +1027,8 @@ async fn resume_or_restart_at(
             client,
             config,
             raw_url,
+            persisted_mirrors,
+            mirrors,
             probe,
             final_path,
             tracker,
@@ -876,8 +1039,11 @@ async fn resume_or_restart_at(
         .await;
     }
 
-    // Update final_url in case of redirect changes that still serve the identical resource.
+    // Update final_url and mirrors in case of redirect changes that still serve the identical resource.
     sidecar.final_url = probe.final_url.to_string();
+    if !persisted_mirrors.is_empty() {
+        sidecar.mirror_urls = persisted_mirrors.clone();
+    }
 
     let resolved_name = display_filename(&final_path, &probe.filename);
     info!(
@@ -904,6 +1070,7 @@ async fn resume_or_restart_at(
     match execute_transfer(
         client.clone(),
         probe.final_url,
+        mirrors,
         final_path.clone(),
         sidecar_file.clone(),
         sidecar,
@@ -925,13 +1092,16 @@ async fn resume_or_restart_at(
             discard_part_and_sidecar(&temp_path, &sidecar_file).await;
             tracker.emit_restarted(reason);
 
-            let fresh_probe = match probe_url(&client, &parsed_url, &mut ctrl_rx).await {
-                Ok(p) => p,
-                Err(err) => {
-                    finish_tracker_for_error(&tracker, &err);
-                    return Err(err);
-                }
-            };
+            let (fresh_probe, fresh_mirrors, fresh_persisted) =
+                match probe_with_mirrors(&client, &parsed_url, &persisted_mirrors, &mut ctrl_rx)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        finish_tracker_for_error(&tracker, &err);
+                        return Err(err);
+                    }
+                };
 
             if let Some(err) = check_control_error(&ctrl_rx) {
                 finish_tracker_for_error(&tracker, &err);
@@ -942,6 +1112,8 @@ async fn resume_or_restart_at(
                 client,
                 config,
                 raw_url,
+                fresh_persisted,
+                fresh_mirrors,
                 fresh_probe,
                 final_path,
                 tracker,
@@ -959,6 +1131,8 @@ async fn run_fresh_at(
     client: Client,
     config: DownloadConfig,
     raw_url: String,
+    persisted_mirrors: Vec<String>,
+    mirrors: MirrorPool,
     probe: ProbeResult,
     final_path: PathBuf,
     tracker: ProgressTracker,
@@ -976,6 +1150,7 @@ async fn run_fresh_at(
         url = %probe.final_url,
         dest = %final_path.display(),
         effective_max_conns,
+        mirrors = mirrors.len(),
         ?plan,
         "starting download"
     );
@@ -995,11 +1170,13 @@ async fn run_fresh_at(
         }
     };
 
-    let sidecar_state = SidecarState::new(raw_url, &probe, &plan, &config);
+    let mut sidecar_state = SidecarState::new(raw_url, &probe, &plan, &config);
+    sidecar_state.mirror_urls = persisted_mirrors;
 
     match execute_transfer(
         client,
         probe.final_url,
+        mirrors,
         final_path,
         sidecar_file,
         sidecar_state,
@@ -1038,6 +1215,7 @@ fn effective_max_connections(
 async fn execute_transfer(
     client: Client,
     url: Url,
+    mirrors: MirrorPool,
     final_path: PathBuf,
     sidecar_file: PathBuf,
     sidecar_state: SidecarState,
@@ -1154,7 +1332,7 @@ async fn execute_transfer(
     let transfer_result = if let Some(coord) = coordinator.clone() {
         execute_segmented(
             client,
-            url.clone(),
+            mirrors,
             total_size,
             worker_count,
             coord,
@@ -1173,7 +1351,7 @@ async fn execute_transfer(
             .map_or(0, |s| s.written_up_to);
         run_single(
             client,
-            url.clone(),
+            mirrors,
             sidecar_state.total_size,
             sidecar_state.accept_ranges,
             initial_written,
@@ -1287,7 +1465,7 @@ async fn execute_transfer(
 #[allow(clippy::too_many_arguments)]
 async fn execute_segmented(
     client: Client,
-    url: Url,
+    mirrors: MirrorPool,
     total_size: u64,
     worker_count: usize,
     coordinator: SegmentCoordinator,
@@ -1302,7 +1480,7 @@ async fn execute_segmented(
 
     for _ in 0..worker_count {
         let seg_client = client.clone();
-        let seg_url = url.clone();
+        let seg_mirrors = mirrors.clone();
         let seg_coord = coordinator.clone();
         let seg_validators = validators.clone();
         let seg_writer = writer.clone();
@@ -1317,7 +1495,7 @@ async fn execute_segmented(
                 };
                 match run_dynamic_segment(
                     seg_client.clone(),
-                    seg_url.clone(),
+                    seg_mirrors.clone(),
                     seg.clone(),
                     total_size,
                     seg_validators.clone(),

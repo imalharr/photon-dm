@@ -1,6 +1,7 @@
 //! `photon-core` manages persistent download state, queues, weekly schedules,
 //! category routing, checksum verification, startup recovery, and local Unix-socket IPC.
 
+pub mod bandwidth_yield;
 pub mod category;
 pub mod checksum;
 pub mod db;
@@ -13,9 +14,14 @@ pub mod post_action;
 pub mod schedule;
 pub mod torrent;
 pub mod unpack;
+pub mod ytdlp;
 
 use std::path::PathBuf;
 
+pub use crate::bandwidth_yield::{
+    ActivityDetector, BandwidthYieldStatus, DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS,
+    SystemActivityDetector, YieldTrigger, YieldTriggerKind,
+};
 pub use crate::category::{Category, classify, default_category_dirs};
 pub use crate::checksum::{
     ChecksumAlgorithm, ChecksumResult, ExpectedChecksum, compute_file_digest, verify_file_checksum,
@@ -39,6 +45,7 @@ pub use crate::schedule::{
     QueueSchedule, SystemClock, format_hhmm, parse_days_mask, parse_hhmm,
 };
 pub use crate::torrent::TorrentStreamInfo;
+pub use crate::ytdlp::{MediaFormat, MediaProbeInfo, YtdlpStatus};
 
 /// Returns the default XDG data directory for Photon (`$XDG_DATA_HOME/photon` or `~/.local/share/photon`).
 #[must_use]
