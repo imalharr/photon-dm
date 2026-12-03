@@ -221,6 +221,66 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Parses a `.sha256` / `.sha1` / `.md5` sidecar file (e.g. `sha256sum` output or bare digest)
+/// and returns a canonical `<algo>:<hex>` checksum string for `target_filename` if found.
+#[must_use]
+pub fn parse_sidecar_checksum(
+    content: &str,
+    target_filename: &str,
+    algorithm: ChecksumAlgorithm,
+) -> Option<String> {
+    let expected_len = algorithm.hex_len();
+    let target_lower = target_filename.trim().to_ascii_lowercase();
+    let mut single_bare_candidate: Option<String> = None;
+    let mut non_empty_lines = 0usize;
+
+    for raw_line in content.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        non_empty_lines += 1;
+
+        let mut parts = line.split_whitespace();
+        let Some(first) = parts.next() else {
+            continue;
+        };
+        let is_valid_hex =
+            first.len() == expected_len && first.bytes().all(|b| b.is_ascii_hexdigit());
+        if !is_valid_hex {
+            continue;
+        }
+
+        if let Some(rest) = parts.next() {
+            let file_token = rest.trim_start_matches('*');
+            let base = file_token
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(file_token)
+                .to_ascii_lowercase();
+            if base == target_lower {
+                return Some(format!(
+                    "{}:{}",
+                    algorithm.as_str(),
+                    first.to_ascii_lowercase()
+                ));
+            }
+        } else {
+            single_bare_candidate = Some(format!(
+                "{}:{}",
+                algorithm.as_str(),
+                first.to_ascii_lowercase()
+            ));
+        }
+    }
+
+    if non_empty_lines == 1 {
+        single_bare_candidate
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -271,5 +331,25 @@ mod tests {
         assert!(ExpectedChecksum::parse("sha512:abcd").is_err());
         assert!(ExpectedChecksum::parse("sha256:nothex").is_err());
         assert!(ExpectedChecksum::parse("12345").is_err());
+    }
+
+    #[test]
+    fn parses_sidecar_checksum_formats() {
+        let hex = "a".repeat(64);
+        let multi = format!(
+            "# checksums\n{}  other.iso\n{} *archlinux-2026.iso\n",
+            "b".repeat(64),
+            hex
+        );
+        assert_eq!(
+            parse_sidecar_checksum(&multi, "archlinux-2026.iso", ChecksumAlgorithm::Sha256),
+            Some(format!("sha256:{hex}"))
+        );
+
+        let bare = format!("{hex}\n");
+        assert_eq!(
+            parse_sidecar_checksum(&bare, "anything.iso", ChecksumAlgorithm::Sha256),
+            Some(format!("sha256:{hex}"))
+        );
     }
 }

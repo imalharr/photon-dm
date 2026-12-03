@@ -32,13 +32,27 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// falling back to `/tmp/photon-<uid>.sock` if `XDG_RUNTIME_DIR` is unset or empty.
 #[must_use]
 pub fn default_socket_path() -> PathBuf {
-    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !runtime_dir.trim().is_empty()
+    #[cfg(unix)]
     {
-        return PathBuf::from(runtime_dir).join("photon.sock");
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !runtime_dir.trim().is_empty()
+        {
+            return PathBuf::from(runtime_dir).join("photon.sock");
+        }
+        let uid = unsafe { libc::geteuid() };
+        PathBuf::from(format!("/tmp/photon-{uid}.sock"))
     }
-    let uid = unsafe { libc::geteuid() };
-    PathBuf::from(format!("/tmp/photon-{uid}.sock"))
+    #[cfg(windows)]
+    {
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA")
+            && !local_app_data.trim().is_empty()
+        {
+            return PathBuf::from(local_app_data)
+                .join("Photon")
+                .join("photon.ipc");
+        }
+        std::env::temp_dir().join("photon.ipc")
+    }
 }
 
 /// Client-to-server IPC request (serialized as one JSON line).

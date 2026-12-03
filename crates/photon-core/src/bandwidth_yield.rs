@@ -220,9 +220,27 @@ fn display_game_name(comm: &str, cmdline: &str) -> String {
 
 #[cfg(target_os = "linux")]
 fn detect_system_activity(custom_processes: &[String]) -> Option<YieldTrigger> {
+    if is_feral_gamemode_active() {
+        return Some(YieldTrigger {
+            kind: YieldTriggerKind::Game,
+            process_name: "gamemode".to_owned(),
+        });
+    }
     let entries = read_linux_proc_entries();
     let mic_active = is_linux_mic_capture_active();
     match_process_entries(&entries, custom_processes, mic_active)
+}
+
+#[cfg(target_os = "linux")]
+fn is_feral_gamemode_active() -> bool {
+    let Ok(output) = std::process::Command::new("gamemoded").arg("-s").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+    stdout.contains("is active")
 }
 
 #[cfg(target_os = "linux")]
@@ -294,6 +312,16 @@ fn is_linux_mic_capture_active() -> bool {
                     return true;
                 }
             }
+        }
+    }
+    if let Ok(output) = std::process::Command::new("pactl")
+        .args(["list", "source-outputs", "short"])
+        .output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.lines().any(|line| !line.trim().is_empty()) {
+            return true;
         }
     }
     false

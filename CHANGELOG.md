@@ -2,6 +2,18 @@
 
 All notable changes to Photon are documented in this file.
 
+## [0.5.0] - 2026-12-03
+
+### Added
+- **Windows Release Support (`x86_64`)**:
+  - Win32 Bandwidth Yield via `tasklist` process detection + Windows microphone consent store check.
+  - Native Windows `GetDiskFreeSpaceExW` disk pre-flight, `seek_write` positional `.part` writer, `127.0.0.1` loopback IPC, `explorer.exe`/`start` shell openers, and `photon-app.exe` detached launcher.
+  - PowerShell native messaging host registry installer/uninstaller (`scripts/install-native-host.ps1`, `scripts/uninstall-native-host.ps1`) for Firefox, Chrome, Edge, and Brave.
+  - GitHub Actions `windows-latest` CI verification and NSIS (`.exe`) + MSI (`.msi`) release installer builds.
+- **Linux OS Depth**:
+  - Feral GameMode (`gamemoded -s`) and PipeWire/PulseAudio (`pactl list source-outputs`) hooks in Bandwidth Yield.
+  - `.sha256` / `.sha1` / `.md5` sidecar checksum parser (`parse_sidecar_checksum`) for ISO/archive integrity verification.
+
 ## [0.4.0] - 2026-12-03
 
 ### Added
