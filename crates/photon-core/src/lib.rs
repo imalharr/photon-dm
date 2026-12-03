@@ -11,6 +11,7 @@ pub mod ipc;
 pub mod manager;
 pub mod models;
 pub mod post_action;
+pub mod rules;
 pub mod schedule;
 pub mod torrent;
 pub mod unpack;
@@ -36,15 +37,23 @@ pub use crate::ipc::{
 };
 pub use crate::manager::{CoreConfig, Manager};
 pub use crate::models::{
-    AddDownloadRequest, CoreEvent, DEFAULT_QUEUE_ID, DownloadFilter, DownloadRecord, DownloadState,
-    PostAction, ProbeInfo, QueueRecord, QueueUpdate, SegmentSnapshot, Settings, SpeedLimitTarget,
+    AddDownloadRequest, CoreEvent, CoreStatusSummary, DEFAULT_QUEUE_ID, DownloadFilter,
+    DownloadRecord, DownloadState, PostAction, ProbeInfo, QueueRecord, QueueUpdate,
+    SeedRatioPolicy, SegmentSnapshot, Settings, SpeedLimitTarget, resolve_effective_seed_ratio,
 };
 pub use crate::post_action::{PostActionExecutor, SystemPostActionExecutor};
+pub use crate::rules::{
+    RoutingDecision, RoutingRule, RoutingRuleInput, domain_matches, evaluate_routing_rules,
+    glob_match_ci,
+};
 pub use crate::schedule::{
     Clock, DAY_FRI, DAY_MON, DAY_SAT, DAY_SUN, DAY_THU, DAY_TUE, DAY_WED, DAYS_ALL, FakeClock,
     QueueSchedule, SystemClock, format_hhmm, parse_days_mask, parse_hhmm,
 };
-pub use crate::torrent::TorrentStreamInfo;
+pub use crate::torrent::{
+    TorrentDetails, TorrentFileEntry, TorrentFileProgress, TorrentMetadataPreview,
+    TorrentStreamInfo,
+};
 pub use crate::ytdlp::{MediaFormat, MediaProbeInfo, YtdlpStatus};
 
 /// Returns the default XDG data directory for Photon (`$XDG_DATA_HOME/photon` or `~/.local/share/photon`).

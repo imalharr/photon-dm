@@ -15,7 +15,11 @@ export function matchesStatusBucket(
     case "all":
       return true;
     case "downloading":
-      return dl.status === "downloading" || dl.status === "probing";
+      return (
+        dl.status === "downloading" ||
+        dl.status === "probing" ||
+        dl.status === "seeding"
+      );
     case "queued":
       return dl.status === "queued" || dl.status === "paused";
     case "completed":

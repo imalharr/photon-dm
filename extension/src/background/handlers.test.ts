@@ -6,14 +6,21 @@ import {
 } from "../shared/constants.js";
 import type { ExtensionSettings, HostResponse } from "../shared/types.js";
 import {
+  BADGE_ALARM_NAME,
   handleContextMenuClick,
   handleDownloadItem,
+  inspectActiveTab,
   MENU_DOWNLOAD_LINK,
   MENU_DOWNLOAD_SELECTION,
+  MENU_GRAB_MEDIA,
+  MENU_GRAB_PAGE_LINKS,
   queryPopupStatus,
   recordAltClick,
+  refreshActiveBadge,
   registerListeners,
   resetAltBypassMemoryForTests,
+  sendBatchToHost,
+  setupContextMenus,
 } from "./handlers.js";
 
 interface MockEnv {
@@ -24,6 +31,19 @@ interface MockEnv {
   eraseDownload: ReturnType<typeof vi.fn>;
   cookiesGetAll: ReturnType<typeof vi.fn>;
   executeScript: ReturnType<typeof vi.fn>;
+  setBadgeText: ReturnType<typeof vi.fn>;
+  setBadgeBackgroundColor: ReturnType<typeof vi.fn>;
+  alarmCreate: ReturnType<typeof vi.fn>;
+  alarmListeners: Array<(alarm: { name: string }) => void>;
+  messageListeners: Array<
+    (
+      msg: unknown,
+      sender: unknown,
+      sendResponse: (resp?: unknown) => void,
+    ) => boolean | Promise<unknown> | void
+  >;
+  contextMenusCreate: ReturnType<typeof vi.fn>;
+  tabsQuery: ReturnType<typeof vi.fn>;
   onDeterminingFilenameListeners: Array<
     (item: unknown, suggest: (s?: { filename?: string }) => void) => boolean | void
   >;
@@ -32,6 +52,7 @@ interface MockEnv {
 
 function installMockChrome(options?: {
   includeDeterminingFilename?: boolean;
+  includeActionAndAlarms?: boolean;
   initialSettings?: Partial<ExtensionSettings>;
 }): MockEnv {
   const localStore: Record<string, unknown> = {};
@@ -63,6 +84,15 @@ function installMockChrome(options?: {
       ],
     },
   ]);
+  const setBadgeText = vi.fn();
+  const setBadgeBackgroundColor = vi.fn();
+  const alarmCreate = vi.fn();
+  const alarmListeners: MockEnv["alarmListeners"] = [];
+  const messageListeners: MockEnv["messageListeners"] = [];
+  const contextMenusCreate = vi.fn();
+  const tabsQuery = vi.fn(async () => [
+    { id: 10, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", title: "Demo" },
+  ]);
 
   const onDeterminingFilenameListeners: MockEnv["onDeterminingFilenameListeners"] =
     [];
@@ -90,7 +120,11 @@ function installMockChrome(options?: {
       },
       sendMessage: vi.fn(),
       openOptionsPage: vi.fn(),
-      onMessage: { addListener: vi.fn() },
+      onMessage: {
+        addListener: (fn: MockEnv["messageListeners"][number]) => {
+          messageListeners.push(fn);
+        },
+      },
       onInstalled: { addListener: vi.fn() },
       onStartup: { addListener: vi.fn() },
     },
@@ -153,12 +187,48 @@ function installMockChrome(options?: {
     },
     contextMenus: {
       removeAll: (cb?: () => void) => cb?.(),
-      create: vi.fn(),
+      create: contextMenusCreate,
       onClicked: { addListener: vi.fn() },
     },
     scripting: {
       executeScript,
     },
+    tabs: {
+      query: (
+        _queryInfo: { active?: boolean; currentWindow?: boolean },
+        cb?: (tabs: Array<{ id?: number; url?: string; title?: string }>) => void,
+      ) => {
+        Promise.resolve(tabsQuery()).then((tabs) => cb?.(tabs));
+      },
+    },
+    ...(options?.includeActionAndAlarms
+      ? {
+          action: {
+            setBadgeText: (
+              details: { text: string },
+              cb?: () => void,
+            ) => {
+              setBadgeText(details);
+              cb?.();
+            },
+            setBadgeBackgroundColor: (
+              details: { color: string },
+              cb?: () => void,
+            ) => {
+              setBadgeBackgroundColor(details);
+              cb?.();
+            },
+          },
+          alarms: {
+            create: alarmCreate,
+            onAlarm: {
+              addListener: (fn: (alarm: { name: string }) => void) => {
+                alarmListeners.push(fn);
+              },
+            },
+          },
+        }
+      : {}),
   };
 
   (globalThis as unknown as { chrome?: unknown; browser?: unknown }).browser =
@@ -173,6 +243,13 @@ function installMockChrome(options?: {
     eraseDownload,
     cookiesGetAll,
     executeScript,
+    setBadgeText,
+    setBadgeBackgroundColor,
+    alarmCreate,
+    alarmListeners,
+    messageListeners,
+    contextMenusCreate,
+    tabsQuery,
     onDeterminingFilenameListeners,
     onCreatedListeners,
   };
@@ -396,5 +473,259 @@ describe("queryPopupStatus", () => {
       appRunning: false,
       error: "Host not installed",
     });
+  });
+
+  it("propagates activeCount, queuedCount, and ytdlpAvailable when status is supported", async () => {
+    const env = installMockChrome({ includeActionAndAlarms: true });
+    env.nativeResponder.mockImplementation(
+      async (_host: string, msg: unknown): Promise<HostResponse> => {
+        const type = (msg as { type: string }).type;
+        if (type === "hello") {
+          return { ok: true, version: "0.4.0", app_running: true };
+        }
+        return {
+          ok: true,
+          app_running: true,
+          active_count: 3,
+          queued_count: 2,
+          ytdlp_available: true,
+        };
+      },
+    );
+
+    expect(await queryPopupStatus()).toEqual({
+      enabled: true,
+      hostConnected: true,
+      hostVersion: "0.4.0",
+      appRunning: true,
+      activeCount: 3,
+      queuedCount: 2,
+      ytdlpAvailable: true,
+    });
+    expect(env.setBadgeText).toHaveBeenCalledWith({ text: "3" });
+  });
+});
+
+describe("Extension v2 features (media grab, batch grabber, live badge)", () => {
+  it("registers all four context menus including media grab and page links", async () => {
+    const env = installMockChrome();
+    await setupContextMenus();
+
+    const createdIds = env.contextMenusCreate.mock.calls.map(
+      (call) => (call[0] as { id: string }).id,
+    );
+    expect(createdIds).toEqual([
+      MENU_DOWNLOAD_LINK,
+      MENU_DOWNLOAD_SELECTION,
+      MENU_GRAB_MEDIA,
+      MENU_GRAB_PAGE_LINKS,
+    ]);
+  });
+
+  it("handles MENU_GRAB_MEDIA by sending ytdlp_format and refreshing badge", async () => {
+    const env = installMockChrome({ includeActionAndAlarms: true });
+    env.nativeResponder.mockImplementation(
+      async (_host: string, msg: unknown): Promise<HostResponse> => {
+        const type = (msg as { type: string }).type;
+        if (type === "status") {
+          return { ok: true, app_running: true, active_count: 1, queued_count: 0 };
+        }
+        return { ok: true, id: "dl-yt", app_running: true };
+      },
+    );
+
+    await handleContextMenuClick(
+      {
+        menuItemId: MENU_GRAB_MEDIA,
+        pageUrl: "https://www.youtube.com/watch?v=abc123",
+      },
+      { id: 10, url: "https://www.youtube.com/watch?v=abc123" },
+    );
+
+    expect(env.nativeResponder).toHaveBeenNthCalledWith(
+      1,
+      NATIVE_HOST_NAME,
+      expect.objectContaining({
+        type: "add",
+        url: "https://www.youtube.com/watch?v=abc123",
+        ytdlp_format: "bestvideo+bestaudio/best",
+      }),
+    );
+    expect(env.setBadgeText).toHaveBeenCalledWith({ text: "1" });
+  });
+
+  it("handles MENU_GRAB_PAGE_LINKS via inspectActivePage and add_batch", async () => {
+    const env = installMockChrome({ includeActionAndAlarms: true });
+    env.executeScript.mockResolvedValueOnce([
+      {
+        result: {
+          hasVideoElement: false,
+          links: [
+            { url: "https://cdn.example.com/a.iso", text: "A", tag: "a" },
+            { url: "https://cdn.example.com/index.html", text: "Home", tag: "a" },
+            { url: "https://cdn.example.com/b.zip", text: "B", tag: "a" },
+          ],
+        },
+      },
+    ]);
+    env.nativeResponder.mockImplementation(
+      async (_host: string, msg: unknown): Promise<HostResponse> => {
+        const type = (msg as { type: string }).type;
+        if (type === "add_batch") {
+          return { ok: true, added_count: 2, ids: ["1", "2"] };
+        }
+        return { ok: true, app_running: true, active_count: 2, queued_count: 0 };
+      },
+    );
+
+    await handleContextMenuClick(
+      { menuItemId: MENU_GRAB_PAGE_LINKS, pageUrl: "https://cdn.example.com/" },
+      { id: 5, url: "https://cdn.example.com/" },
+    );
+
+    expect(env.nativeResponder).toHaveBeenNthCalledWith(
+      1,
+      NATIVE_HOST_NAME,
+      expect.objectContaining({
+        type: "add_batch",
+        items: [
+          expect.objectContaining({ url: "https://cdn.example.com/a.iso" }),
+          expect.objectContaining({ url: "https://cdn.example.com/b.zip" }),
+        ],
+      }),
+    );
+    expect(env.cookiesGetAll).toHaveBeenCalledTimes(1);
+    expect(env.setBadgeText).toHaveBeenCalledWith({ text: "2" });
+  });
+
+  it("falls back to individual add requests when older host rejects add_batch", async () => {
+    const env = installMockChrome();
+    env.nativeResponder
+      .mockResolvedValueOnce({
+        ok: false,
+        error: "invalid JSON request: unknown variant `add_batch`",
+      })
+      .mockResolvedValueOnce({ ok: true, id: "1" })
+      .mockResolvedValueOnce({ ok: true, id: "2" });
+
+    const res = await sendBatchToHost([
+      { url: "https://cdn.example.com/a.iso" },
+      { url: "https://cdn.example.com/b.zip" },
+    ]);
+
+    expect(res).toEqual({ ok: true, addedCount: 2 });
+    expect(env.nativeResponder).toHaveBeenCalledTimes(3);
+    expect(env.nativeResponder.mock.calls[1][1]).toMatchObject({
+      type: "add",
+      url: "https://cdn.example.com/a.iso",
+    });
+    expect(env.nativeResponder.mock.calls[2][1]).toMatchObject({
+      type: "add",
+      url: "https://cdn.example.com/b.zip",
+    });
+  });
+
+  it("updates badge text with 99+ cap and clears on 0, stopped, or error", async () => {
+    const env = installMockChrome({ includeActionAndAlarms: true });
+
+    env.nativeResponder.mockResolvedValueOnce({
+      ok: true,
+      app_running: true,
+      active_count: 145,
+      queued_count: 5,
+    });
+    expect(await refreshActiveBadge()).toBe(145);
+    expect(env.setBadgeBackgroundColor).toHaveBeenCalledWith({
+      color: "#e5a93c",
+    });
+    expect(env.setBadgeText).toHaveBeenLastCalledWith({ text: "99+" });
+
+    env.nativeResponder.mockResolvedValueOnce({
+      ok: true,
+      app_running: true,
+      active_count: 0,
+      queued_count: 0,
+    });
+    expect(await refreshActiveBadge()).toBe(0);
+    expect(env.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+
+    env.nativeResponder.mockResolvedValueOnce({
+      ok: true,
+      app_running: false,
+      active_count: 4,
+    });
+    expect(await refreshActiveBadge()).toBe(0);
+    expect(env.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+
+    env.nativeResponder.mockRejectedValueOnce(new Error("Host disconnected"));
+    expect(await refreshActiveBadge()).toBe(0);
+    expect(env.setBadgeText).toHaveBeenLastCalledWith({ text: "" });
+  });
+
+  it("registers badge alarm polling and handles inspect_active_tab, grab_media, and send_batch messages", async () => {
+    const env = installMockChrome({ includeActionAndAlarms: true });
+    env.executeScript.mockResolvedValueOnce([
+      {
+        result: {
+          hasVideoElement: true,
+          links: [
+            { url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", text: "Watch", tag: "a" },
+            { url: "https://cdn.example.com/video.mp4", text: "MP4", tag: "video" },
+          ],
+        },
+      },
+    ]);
+
+    registerListeners();
+    expect(env.alarmCreate).toHaveBeenCalledWith(BADGE_ALARM_NAME, {
+      periodInMinutes: 0.5,
+    });
+    expect(env.alarmListeners).toHaveLength(1);
+
+    const inspection = await inspectActiveTab();
+    expect(inspection.isVideoPage).toBe(true);
+    expect(inspection.siteLabel).toBe("YouTube");
+    expect(inspection.preselectedUrls).toContain(
+      "https://cdn.example.com/video.mp4",
+    );
+
+    env.nativeResponder.mockImplementation(
+      async (_host: string, msg: unknown): Promise<HostResponse> => {
+        const type = (msg as { type: string }).type;
+        if (type === "status") {
+          return { ok: true, app_running: true, active_count: 2 };
+        }
+        if (type === "add_batch") {
+          return { ok: true, added_count: 1 };
+        }
+        return { ok: true, id: "dl-1" };
+      },
+    );
+
+    const listener = env.messageListeners[0];
+    const grabResp = await new Promise((resolve) => {
+      listener(
+        {
+          type: "grab_media",
+          url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+          ytdlpFormat: "bestaudio/best",
+        },
+        {},
+        resolve,
+      );
+    });
+    expect(grabResp).toEqual({ ok: true });
+
+    const batchResp = await new Promise((resolve) => {
+      listener(
+        {
+          type: "send_batch",
+          items: [{ url: "https://cdn.example.com/video.mp4" }],
+        },
+        {},
+        resolve,
+      );
+    });
+    expect(batchResp).toEqual({ ok: true, addedCount: 1 });
   });
 });

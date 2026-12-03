@@ -2,12 +2,15 @@ import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS } from "./constants.js";
 import {
   domainMatches,
+  extractAndFilterPageLinks,
   extractExtension,
   filterBatchLinks,
+  getLinkCategory,
+  isLinkPreselected,
   parseListInput,
   shouldInterceptDownload,
 } from "./rules.js";
-import type { ExtensionSettings } from "./types.js";
+import type { ExtensionSettings, PageLinkItem } from "./types.js";
 
 function makeSettings(
   overrides: Partial<ExtensionSettings> = {},
@@ -182,6 +185,163 @@ describe("rules engine", () => {
       "zip",
       "xz",
       "tar",
+    ]);
+  });
+
+  it("extracts and filters page links by deduplication, rules, category, and search text", () => {
+    const items: PageLinkItem[] = [
+      {
+        url: "https://cdn.example.org/ubuntu-24.04.iso#mirror",
+        text: "Ubuntu ISO",
+        tag: "a",
+      },
+      {
+        url: "https://cdn.example.org/ubuntu-24.04.iso",
+        text: "Ubuntu ISO duplicate",
+        tag: "a",
+      },
+      {
+        url: "https://cdn.example.org/clip.mp4",
+        text: "Demo video",
+        tag: "video",
+      },
+      {
+        url: "https://cdn.example.org/soundtrack.flac",
+        text: "OST",
+        tag: "a",
+      },
+      {
+        url: "https://cdn.example.org/manual.pdf",
+        text: "User manual",
+        tag: "a",
+      },
+      {
+        url: "magnet:?xt=urn:btih:0123456789abcdef",
+        text: "Magnet mirror",
+        tag: "a",
+      },
+      {
+        url: "https://cdn.example.org/index.html",
+        text: "Home",
+        tag: "a",
+      },
+      {
+        url: "https://blocked.example/secret.zip",
+        text: "Blocked",
+        tag: "a",
+      },
+      {
+        url: "javascript:void(0)",
+        text: "JS link",
+        tag: "a",
+      },
+    ];
+
+    const settings = makeSettings({
+      excludedDomains: ["blocked.example"],
+      excludedExtensions: ["html"],
+      includedExtensions: [],
+    });
+
+    const allValid = extractAndFilterPageLinks(items, settings);
+    expect(allValid.map((i) => i.url)).toEqual([
+      "https://cdn.example.org/ubuntu-24.04.iso",
+      "https://cdn.example.org/clip.mp4",
+      "https://cdn.example.org/soundtrack.flac",
+      "https://cdn.example.org/manual.pdf",
+      "magnet:?xt=urn:btih:0123456789abcdef",
+    ]);
+
+    expect(
+      extractAndFilterPageLinks(items, settings, { categoryFilter: "archives" }).map(
+        (i) => i.url,
+      ),
+    ).toEqual(["https://cdn.example.org/ubuntu-24.04.iso"]);
+
+    expect(
+      extractAndFilterPageLinks(items, settings, { categoryFilter: "torrents" }).map(
+        (i) => i.url,
+      ),
+    ).toEqual(["magnet:?xt=urn:btih:0123456789abcdef"]);
+
+    expect(
+      extractAndFilterPageLinks(items, settings, { filterText: "*.flac" }).map(
+        (i) => i.url,
+      ),
+    ).toEqual(["https://cdn.example.org/soundtrack.flac"]);
+
+    expect(
+      extractAndFilterPageLinks(items, settings, { filterText: "manual" }).map(
+        (i) => i.url,
+      ),
+    ).toEqual(["https://cdn.example.org/manual.pdf"]);
+
+    const strictSettings = makeSettings({
+      excludedDomains: ["blocked.example"],
+      excludedExtensions: ["html"],
+      includedExtensions: ["iso"],
+    });
+    expect(
+      extractAndFilterPageLinks(items, strictSettings).map((i) => i.url),
+    ).toEqual([
+      "https://cdn.example.org/ubuntu-24.04.iso",
+      "magnet:?xt=urn:btih:0123456789abcdef",
+    ]);
+    expect(
+      extractAndFilterPageLinks(items, strictSettings, {
+        ignoreIncludedExtensions: true,
+      }).length,
+    ).toBe(5);
+  });
+
+  it("categorizes and pre-selects downloadable page links", () => {
+    const settings = makeSettings();
+    expect(
+      getLinkCategory({ url: "https://ex.com/a.tar.gz", text: "", tag: "a" }),
+    ).toBe("archives");
+    expect(
+      getLinkCategory({ url: "https://ex.com/stream", text: "", tag: "video" }),
+    ).toBe("video");
+    expect(
+      getLinkCategory({ url: "https://ex.com/about", text: "About", tag: "a" }),
+    ).toBe("other");
+
+    expect(
+      isLinkPreselected(
+        { url: "https://ex.com/release.zip", text: "ZIP", tag: "a" },
+        settings,
+      ),
+    ).toBe(true);
+    expect(
+      isLinkPreselected(
+        { url: "https://ex.com/about", text: "About", tag: "a" },
+        settings,
+      ),
+    ).toBe(false);
+  });
+
+  it("excludes javascript/mailto/data schemes, fragment duplicates, and lookalike domains", () => {
+    const settings = makeSettings({
+      excludedDomains: ["*.example.com"],
+      excludedExtensions: [".exe"],
+      includedExtensions: [],
+    });
+
+    const extracted = extractAndFilterPageLinks(
+      [
+        { url: "javascript:void(0)", text: "JS", tag: "a" },
+        { url: "mailto:user@example.com", text: "Mail", tag: "a" },
+        { url: "data:text/plain;base64,SGVsbG8=", text: "Data", tag: "a" },
+        { url: "https://sub.example.com/file.zip", text: "Blocked", tag: "a" },
+        { url: "https://notexample.com/archive.zip#m1", text: "Ok1", tag: "a" },
+        { url: "https://notexample.com/archive.zip#m2", text: "Ok2", tag: "a" },
+        { url: "https://notexample.com/setup.EXE", text: "Exe", tag: "a" },
+      ],
+      settings,
+    );
+
+    expect(extracted.map((i) => i.url)).toEqual([
+      "https://notexample.com/archive.zip",
     ]);
   });
 });

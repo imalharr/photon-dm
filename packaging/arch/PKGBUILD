@@ -1,8 +1,9 @@
 # Maintainer: Meghmalhar Bhowmick <https://github.com/imalharr>
 pkgname=photon-dm
-pkgver=0.3.0
+pkgver=0.4.0
+_tagver="$pkgver"
 pkgrel=1
-pkgdesc="Multi-connection HTTP(S) download manager for Linux"
+pkgdesc="Multi-connection HTTP(S) and BitTorrent download manager for Linux"
 arch=('x86_64')
 url="https://github.com/imalharr/photon-dm"
 license=('MIT')
@@ -14,6 +15,11 @@ depends=(
   'hicolor-icon-theme'
   'openssl'
 )
+optdepends=(
+  'yt-dlp: probe and download media from video sites'
+  'mpv: stream torrent videos'
+  'vlc: stream torrent videos'
+)
 makedepends=(
   'rust'
   'nodejs'
@@ -21,7 +27,7 @@ makedepends=(
 )
 options=('!lto')
 # Run `updpkgsums` after tagging a release to pin the tarball checksum.
-source=("$pkgname-$pkgver.tar.gz::https://github.com/imalharr/photon-dm/archive/refs/tags/v$pkgver.tar.gz")
+source=("$pkgname-$_tagver.tar.gz::https://github.com/imalharr/photon-dm/archive/refs/tags/v$_tagver.tar.gz")
 sha256sums=('SKIP')
 
 _host_name="io.github.imalharr.photon"
@@ -29,18 +35,18 @@ _chrome_ext_id="pkpcmnhjddlikjkcncbkkbbmhnlfhfjc"
 _firefox_gecko_id="photon@imalharr.github.io"
 
 build() {
-  cd "$srcdir/$pkgname-$pkgver/photon-app"
+  cd "$srcdir/$pkgname-$_tagver/photon-app"
   npm ci
   npm run build
 
-  cd "$srcdir/$pkgname-$pkgver"
+  cd "$srcdir/$pkgname-$_tagver"
   export CARGO_TARGET_DIR=target
   cargo build --release --locked -p photon-app --features tauri/custom-protocol
   cargo build --release --locked -p photon-host -p photon-cli
 }
 
 package() {
-  cd "$srcdir/$pkgname-$pkgver"
+  cd "$srcdir/$pkgname-$_tagver"
 
   # Binaries
   install -Dm755 target/release/photon-app "$pkgdir/usr/bin/photon-app"

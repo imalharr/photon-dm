@@ -8,6 +8,49 @@ use serde::{Deserialize, Serialize};
 /// Maximum accepted native messaging payload size (1 MiB).
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
 
+/// Single item inside [`HostRequest::AddBatch`].
+#[derive(Clone, Deserialize)]
+pub struct BatchAddItem {
+    /// HTTP(S) or magnet URL to download.
+    pub url: String,
+    /// Optional HTTP `Referer` URL.
+    #[serde(default)]
+    pub referrer: Option<String>,
+    /// Optional raw `Cookie` header value (never logged).
+    #[serde(default)]
+    pub cookies: Option<String>,
+    /// Optional browser `User-Agent` string.
+    #[serde(default)]
+    pub user_agent: Option<String>,
+    /// Optional filename hint from the browser.
+    #[serde(default)]
+    pub filename: Option<String>,
+    /// Optional file size hint in bytes.
+    #[serde(default)]
+    pub size: Option<u64>,
+    /// Optional MIME type from the browser.
+    #[serde(default)]
+    pub mime: Option<String>,
+    /// Optional `yt-dlp` format selector.
+    #[serde(default)]
+    pub ytdlp_format: Option<String>,
+}
+
+impl fmt::Debug for BatchAddItem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BatchAddItem")
+            .field("url", &self.url)
+            .field("referrer", &self.referrer)
+            .field("cookies", &self.cookies.as_ref().map(|_| "<redacted>"))
+            .field("user_agent", &self.user_agent)
+            .field("filename", &self.filename)
+            .field("size", &self.size)
+            .field("mime", &self.mime)
+            .field("ytdlp_format", &self.ytdlp_format)
+            .finish()
+    }
+}
+
 /// Incoming request from the browser extension.
 #[derive(Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -16,6 +59,8 @@ pub enum HostRequest {
     Hello,
     /// Liveness check.
     Ping,
+    /// Query running core download counts and `yt-dlp` availability without launching `photon-app`.
+    Status,
     /// Hand off a download to `photon-core`.
     Add {
         /// HTTP(S) URL to download.
@@ -38,6 +83,14 @@ pub enum HostRequest {
         /// Optional MIME type from the browser.
         #[serde(default)]
         mime: Option<String>,
+        /// Optional `yt-dlp` format selector.
+        #[serde(default)]
+        ytdlp_format: Option<String>,
+    },
+    /// Queue multiple downloads in one native messaging round-trip.
+    AddBatch {
+        /// Items to forward to `photon-core`.
+        items: Vec<BatchAddItem>,
     },
 }
 
@@ -46,6 +99,7 @@ impl fmt::Debug for HostRequest {
         match self {
             Self::Hello => f.write_str("HostRequest::Hello"),
             Self::Ping => f.write_str("HostRequest::Ping"),
+            Self::Status => f.write_str("HostRequest::Status"),
             Self::Add {
                 url,
                 referrer,
@@ -54,6 +108,7 @@ impl fmt::Debug for HostRequest {
                 filename,
                 size,
                 mime,
+                ytdlp_format,
             } => f
                 .debug_struct("HostRequest::Add")
                 .field("url", url)
@@ -63,6 +118,11 @@ impl fmt::Debug for HostRequest {
                 .field("filename", filename)
                 .field("size", size)
                 .field("mime", mime)
+                .field("ytdlp_format", ytdlp_format)
+                .finish(),
+            Self::AddBatch { items } => f
+                .debug_struct("HostRequest::AddBatch")
+                .field("items", items)
                 .finish(),
         }
     }
@@ -91,6 +151,21 @@ pub struct HostResponse {
     /// Error description when `ok == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Active download count (returned by `status`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_count: Option<usize>,
+    /// Queued download count (returned by `status`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_count: Option<usize>,
+    /// Whether `yt-dlp` is available (returned by `status`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ytdlp_available: Option<bool>,
+    /// Number of queued items (returned by `add_batch`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added_count: Option<usize>,
+    /// Created download IDs (returned by `add_batch`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<String>>,
 }
 
 impl HostResponse {
@@ -105,6 +180,11 @@ impl HostResponse {
             id: None,
             message: None,
             error: None,
+            active_count: None,
+            queued_count: None,
+            ytdlp_available: None,
+            added_count: None,
+            ids: None,
         }
     }
 
@@ -119,6 +199,49 @@ impl HostResponse {
             id: None,
             message: Some("pong".to_owned()),
             error: None,
+            active_count: None,
+            queued_count: None,
+            ytdlp_available: None,
+            added_count: None,
+            ids: None,
+        }
+    }
+
+    /// Builds a `status` response when `photon-app` is stopped.
+    #[must_use]
+    pub fn status_stopped() -> Self {
+        Self {
+            ok: true,
+            version: None,
+            protocol_version: None,
+            app_running: Some(false),
+            id: None,
+            message: None,
+            error: None,
+            active_count: Some(0),
+            queued_count: Some(0),
+            ytdlp_available: None,
+            added_count: None,
+            ids: None,
+        }
+    }
+
+    /// Builds a `status` response when `photon-app` is running.
+    #[must_use]
+    pub fn status(active_count: usize, queued_count: usize, ytdlp_available: Option<bool>) -> Self {
+        Self {
+            ok: true,
+            version: None,
+            protocol_version: None,
+            app_running: Some(true),
+            id: None,
+            message: None,
+            error: None,
+            active_count: Some(active_count),
+            queued_count: Some(queued_count),
+            ytdlp_available,
+            added_count: None,
+            ids: None,
         }
     }
 
@@ -133,6 +256,30 @@ impl HostResponse {
             id,
             message,
             error: None,
+            active_count: None,
+            queued_count: None,
+            ytdlp_available: None,
+            added_count: None,
+            ids: None,
+        }
+    }
+
+    /// Builds a successful `add_batch` response.
+    #[must_use]
+    pub fn batch_added(ids: Vec<String>, message: Option<String>) -> Self {
+        Self {
+            ok: true,
+            version: None,
+            protocol_version: None,
+            app_running: Some(true),
+            id: None,
+            message,
+            error: None,
+            active_count: None,
+            queued_count: None,
+            ytdlp_available: None,
+            added_count: Some(ids.len()),
+            ids: Some(ids),
         }
     }
 
@@ -147,6 +294,11 @@ impl HostResponse {
             id: None,
             message: None,
             error: Some(msg.into()),
+            active_count: None,
+            queued_count: None,
+            ytdlp_available: None,
+            added_count: None,
+            ids: None,
         }
     }
 }
@@ -311,9 +463,41 @@ mod tests {
             filename: None,
             size: None,
             mime: None,
+            ytdlp_format: Some("bestvideo+bestaudio/best".to_owned()),
         };
         let rendered = format!("{req:?}");
         assert!(!rendered.contains("supersecret"));
         assert!(rendered.contains("<redacted>"));
+
+        let batch = HostRequest::AddBatch {
+            items: vec![BatchAddItem {
+                url: "https://example.com/a.zip".to_owned(),
+                referrer: None,
+                cookies: Some("auth=batchsecret".to_owned()),
+                user_agent: None,
+                filename: None,
+                size: None,
+                mime: None,
+                ytdlp_format: None,
+            }],
+        };
+        let batch_rendered = format!("{batch:?}");
+        assert!(!batch_rendered.contains("batchsecret"));
+        assert!(batch_rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn status_and_batch_responses_round_trip() {
+        for resp in [
+            HostResponse::status_stopped(),
+            HostResponse::status(3, 1, Some(true)),
+            HostResponse::batch_added(vec!["id-1".to_owned(), "id-2".to_owned()], None),
+        ] {
+            let mut wire = Vec::new();
+            write_frame(&mut wire, &resp).expect("write frame");
+            let payload = read_frame(&mut Cursor::new(&wire)).expect("read frame");
+            let decoded: HostResponse = serde_json::from_slice(&payload).expect("decode");
+            assert_eq!(decoded, resp);
+        }
     }
 }

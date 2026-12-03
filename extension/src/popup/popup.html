@@ -8,7 +8,7 @@
     <link rel="stylesheet" href="popup.css" />
   </head>
   <body>
-    <main class="popup">
+    <main class="popup" id="popup-root">
       <header class="popup-header">
         <span class="wordmark">Photon</span>
         <label class="toggle" for="enabled-toggle">
@@ -22,10 +22,77 @@
         <div class="status-row">
           <span class="status-dot" id="status-dot"></span>
           <span class="status-title" id="status-title">Checking host...</span>
+          <span class="status-counts" id="status-counts" hidden></span>
         </div>
         <p class="status-detail" id="status-detail">
           Querying local native messaging host.
         </p>
+      </section>
+
+      <section class="media-card" id="media-card">
+        <div class="section-head">
+          <span class="section-title">Video grab</span>
+          <span class="media-site" id="media-site" hidden></span>
+        </div>
+        <p class="media-status" id="media-status">
+          Send this page to Photon with yt-dlp.
+        </p>
+        <div class="media-controls">
+          <select id="media-format" class="select-input" aria-label="Video quality preset">
+            <option value="bestvideo+bestaudio/best">Best (video + audio)</option>
+            <option value="bestvideo[height<=1080]+bestaudio/best[height<=1080]">1080p max</option>
+            <option value="bestvideo[height<=720]+bestaudio/best[height<=720]">720p max</option>
+            <option value="bestaudio/best">Audio only</option>
+          </select>
+          <button id="grab-media-btn" type="button" class="btn btn-primary btn-compact">
+            Grab video
+          </button>
+        </div>
+        <p class="feedback" id="media-feedback" aria-live="polite" hidden></p>
+      </section>
+
+      <button id="open-batch-btn" type="button" class="btn btn-secondary btn-full">
+        Grab page links (0)
+      </button>
+
+      <section class="batch-panel" id="batch-panel" hidden>
+        <div class="batch-toolbar">
+          <input
+            id="batch-filter-input"
+            class="text-input"
+            type="search"
+            placeholder="Filter by name, domain, or *.ext"
+            aria-label="Filter page links"
+          />
+        </div>
+
+        <div class="chip-row" id="batch-category-chips" role="group" aria-label="Link categories">
+          <button type="button" class="chip active" data-category="all">All</button>
+          <button type="button" class="chip" data-category="archives">Archives</button>
+          <button type="button" class="chip" data-category="video">Video</button>
+          <button type="button" class="chip" data-category="audio">Audio</button>
+          <button type="button" class="chip" data-category="documents">Documents</button>
+          <button type="button" class="chip" data-category="torrents">Torrents</button>
+        </div>
+
+        <div class="batch-actions">
+          <label class="show-all-label" for="batch-show-all">
+            <input id="batch-show-all" type="checkbox" />
+            <span>Show all links</span>
+          </label>
+          <div class="batch-selection-btns">
+            <button id="batch-select-all" type="button" class="btn-link">Select all</button>
+            <button id="batch-select-none" type="button" class="btn-link">Select none</button>
+          </div>
+        </div>
+
+        <div class="batch-list" id="batch-list" role="list"></div>
+        <p class="batch-empty" id="batch-empty" hidden>No matching links on this page.</p>
+        <p class="feedback" id="batch-feedback" aria-live="polite" hidden></p>
+
+        <button id="batch-send-btn" type="button" class="btn btn-primary btn-full">
+          Send 0 selected
+        </button>
       </section>
 
       <p class="hint">Hold Alt while clicking a link to download in the browser.</p>
@@ -34,7 +101,7 @@
         <button id="refresh-btn" type="button" class="btn btn-secondary">
           Refresh
         </button>
-        <button id="options-btn" type="button" class="btn btn-primary">
+        <button id="options-btn" type="button" class="btn btn-secondary">
           Options
         </button>
       </footer>

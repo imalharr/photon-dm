@@ -170,7 +170,8 @@ export function App() {
           (d) =>
             d.status === "downloading" ||
             d.status === "probing" ||
-            d.status === "queued",
+            d.status === "queued" ||
+            d.status === "seeding",
         );
         const resumable = selectedRecords.filter(
           (d) =>

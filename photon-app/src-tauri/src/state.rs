@@ -15,6 +15,10 @@ const fn default_yield_limit_bps() -> u64 {
     DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS
 }
 
+const fn default_seed_ratio() -> Option<f64> {
+    Some(0.0)
+}
+
 /// UI color theme preference.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -129,7 +133,7 @@ impl UiSettingsStore {
 }
 
 /// Unified settings payload exchanged between the Tauri backend and React UI.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AppSettings {
     /// Default download folder.
     pub default_download_dir: String,
@@ -161,6 +165,12 @@ pub struct AppSettings {
     /// Optional explicit path to an external `yt-dlp` binary (`None` = auto-detect on `PATH`).
     #[serde(default)]
     pub ytdlp_path: Option<String>,
+    /// Global BitTorrent upload speed cap in bytes/sec (`0` = unlimited).
+    #[serde(default)]
+    pub torrent_global_upload_limit: u64,
+    /// Default BitTorrent seeding ratio (`Some(0.0)` = stop on completion, `None` = unlimited).
+    #[serde(default = "default_seed_ratio")]
+    pub torrent_default_seed_ratio: Option<f64>,
     /// Per-category destination folders keyed by category string (`video`, `audio`, ...).
     pub category_dirs: BTreeMap<Category, String>,
     /// Start minimized to the system tray.
@@ -199,6 +209,8 @@ impl AppSettings {
             bandwidth_yield_limit_bps: core.bandwidth_yield_limit_bps,
             bandwidth_yield_processes: core.bandwidth_yield_processes.clone(),
             ytdlp_path: core.ytdlp_path.clone(),
+            torrent_global_upload_limit: core.torrent_global_upload_limit,
+            torrent_default_seed_ratio: core.torrent_default_seed_ratio,
             category_dirs,
             start_minimized_to_tray: ui.start_minimized_to_tray,
             close_to_tray: ui.close_to_tray,
@@ -243,6 +255,8 @@ impl AppSettings {
             bandwidth_yield_limit_bps: self.bandwidth_yield_limit_bps,
             bandwidth_yield_processes: self.bandwidth_yield_processes,
             ytdlp_path: self.ytdlp_path,
+            torrent_global_upload_limit: self.torrent_global_upload_limit,
+            torrent_default_seed_ratio: self.torrent_default_seed_ratio,
             category_dirs,
         };
         let ui = UiSettings {

@@ -2,7 +2,11 @@ import { useEffect, useId, useRef, useState } from "react";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { api } from "../api/tauri";
 import { useAppStore } from "../store/useAppStore";
-import type { SegmentSnapshot } from "../types";
+import type {
+  SeedRatioPolicy,
+  SegmentSnapshot,
+  TorrentDetails,
+} from "../types";
 import {
   canStreamTorrentVideo,
   displayName,
@@ -66,6 +70,61 @@ const SPEED_PRESETS: { label: string; bytesPerSec: number }[] = [
   { label: "25 MiB/s", bytesPerSec: 25 * 1024 * 1024 },
   { label: "50 MiB/s", bytesPerSec: 50 * 1024 * 1024 },
 ];
+
+const TORRENT_UPLOAD_PRESETS: { label: string; value: string; limit: number | null }[] = [
+  { label: "Global default", value: "default", limit: null },
+  { label: "Unlimited", value: "0", limit: 0 },
+  { label: "256 KiB/s", value: String(256 * 1024), limit: 256 * 1024 },
+  { label: "512 KiB/s", value: String(512 * 1024), limit: 512 * 1024 },
+  { label: "1 MiB/s", value: String(1024 * 1024), limit: 1024 * 1024 },
+  { label: "2 MiB/s", value: String(2 * 1024 * 1024), limit: 2 * 1024 * 1024 },
+  { label: "5 MiB/s", value: String(5 * 1024 * 1024), limit: 5 * 1024 * 1024 },
+];
+
+function policyToSelectKey(policy: SeedRatioPolicy): string {
+  switch (policy.mode) {
+    case "default":
+      return "default";
+    case "disabled":
+      return "disabled";
+    case "unlimited":
+      return "unlimited";
+    case "ratio":
+      if (policy.value === 1) return "1.0";
+      if (policy.value === 1.5) return "1.5";
+      if (policy.value === 2) return "2.0";
+      return "custom";
+  }
+}
+
+function selectKeyToPolicy(key: string, customRaw: string): SeedRatioPolicy | null {
+  switch (key) {
+    case "default":
+      return { mode: "default" };
+    case "disabled":
+      return { mode: "disabled" };
+    case "unlimited":
+      return { mode: "unlimited" };
+    case "1.0":
+      return { mode: "ratio", value: 1.0 };
+    case "1.5":
+      return { mode: "ratio", value: 1.5 };
+    case "2.0":
+      return { mode: "ratio", value: 2.0 };
+    case "custom": {
+      const parsed = Number(customRaw);
+      if (!Number.isFinite(parsed) || parsed < 0) return null;
+      return parsed === 0 ? { mode: "disabled" } : { mode: "ratio", value: parsed };
+    }
+    default:
+      return { mode: "default" };
+  }
+}
+
+function uploadLimitToSelectKey(limit: number | null | undefined): string {
+  if (limit === null || limit === undefined) return "default";
+  return String(limit);
+}
 
 function SpeedCurve({ samples }: { samples: number[] }) {
   const gradId = useId();
@@ -377,11 +436,62 @@ export function DetailPanel() {
   const selectedId = selectedIds.length === 1 ? selectedIds[0] : null;
   const dl = selectedId ? downloads.find((d) => d.id === selectedId) : undefined;
 
+  const [torrentDetails, setTorrentDetails] = useState<TorrentDetails | null>(null);
+  const [customSeedInput, setCustomSeedInput] = useState("1.5");
+  const [customSeedMode, setCustomSeedMode] = useState(false);
+
+  const dlId = dl?.id ?? null;
+  const dlStatus = dl?.status ?? null;
+  const dlIsTorrent = dl ? isTorrentDownload(dl) : false;
+
+  useEffect(() => {
+    if (
+      !dlId ||
+      !dlIsTorrent ||
+      consoleCollapsed ||
+      typeof api.getTorrentDetails !== "function"
+    ) {
+      setTorrentDetails(null);
+      setCustomSeedMode(false);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getTorrentDetails(dlId)
+      .then((details) => {
+        if (cancelled) return;
+        setTorrentDetails(details);
+        if (
+          details.seed_policy.mode === "ratio" &&
+          details.seed_policy.value !== 1 &&
+          details.seed_policy.value !== 1.5 &&
+          details.seed_policy.value !== 2
+        ) {
+          setCustomSeedInput(String(details.seed_policy.value));
+          setCustomSeedMode(true);
+        } else {
+          setCustomSeedMode(false);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setTorrentDetails(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [dlId, dlStatus, dlIsTorrent, consoleCollapsed]);
+
   const activeDownloads = downloads.filter(
-    (d) => d.status === "downloading" || d.status === "probing",
+    (d) =>
+      d.status === "downloading" ||
+      d.status === "probing" ||
+      d.status === "seeding",
   );
   const totalSpeed = activeDownloads.reduce(
-    (sum, d) => sum + (metricsById[d.id]?.speed_bps ?? 0),
+    (sum, d) =>
+      sum +
+      (metricsById[d.id]?.speed_bps ?? 0) +
+      (d.status === "seeding" ? (metricsById[d.id]?.upload_speed_bps ?? 0) : 0),
     0,
   );
   const currentLimit = settings?.global_speed_limit ?? 0;
@@ -472,10 +582,98 @@ export function DetailPanel() {
   const isFinished =
     dl.status === "completed" ||
     dl.status === "verified" ||
-    dl.status === "checksum_mismatch";
+    dl.status === "checksum_mismatch" ||
+    dl.status === "seeding";
   const isOk = dl.status === "completed" || dl.status === "verified";
   const torrent = isTorrentDownload(dl);
   const connCount = metrics?.active_connections ?? 0;
+
+  const uploadSpeed =
+    metrics?.upload_speed_bps ?? torrentDetails?.upload_speed_bps ?? 0;
+  const uploadedBytes =
+    metrics?.uploaded_bytes ??
+    dl.uploaded_bytes ??
+    torrentDetails?.uploaded_bytes ??
+    0;
+  const downloadedBasis = Math.max(dl.size ?? 0, dl.bytes_done, 1);
+  const liveRatio =
+    uploadedBytes > 0
+      ? uploadedBytes / downloadedBasis
+      : (torrentDetails?.seed_ratio ?? 0);
+  const currentUploadLimit =
+    torrentDetails !== null
+      ? torrentDetails.upload_limit_bps
+      : (dl.torrent_upload_limit ?? null);
+  const currentSeedPolicy: SeedRatioPolicy =
+    torrentDetails?.seed_policy ?? dl.torrent_seed_policy ?? { mode: "default" };
+  const uploadLimitSelectVal = uploadLimitToSelectKey(currentUploadLimit);
+  const hasUploadPresetMatch = TORRENT_UPLOAD_PRESETS.some(
+    (p) => p.value === uploadLimitSelectVal,
+  );
+  const seedPolicySelectVal = customSeedMode
+    ? "custom"
+    : policyToSelectKey(currentSeedPolicy);
+
+  const applyTorrentOptions = async (
+    nextUploadLimit: number | null,
+    nextPolicy: SeedRatioPolicy,
+  ) => {
+    if (typeof api.setTorrentOptions !== "function") return;
+    try {
+      const updated = await api.setTorrentOptions({
+        id: dl.id,
+        upload_limit: nextUploadLimit,
+        seed_policy: nextPolicy,
+      });
+      useAppStore.getState().applyEventBatch({
+        progress: [],
+        events: [{ event: "download_updated", download: updated }],
+      });
+      if (typeof api.getTorrentDetails === "function") {
+        const refreshed = await api.getTorrentDetails(dl.id).catch(() => null);
+        if (refreshed) setTorrentDetails(refreshed);
+      }
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
+
+  const handleToggleTorrentFile = async (fileId: number, checked: boolean) => {
+    if (!torrentDetails || typeof api.setTorrentFiles !== "function") return;
+    const currentSelected = torrentDetails.files
+      .filter((f) => f.selected)
+      .map((f) => f.file_id);
+    if (!checked && currentSelected.length <= 1) {
+      pushToast({
+        kind: "error",
+        message: "At least one file must remain selected",
+      });
+      return;
+    }
+    const nextSelected = checked
+      ? Array.from(new Set([...currentSelected, fileId])).sort((a, b) => a - b)
+      : currentSelected.filter((id) => id !== fileId);
+    try {
+      const updated = await api.setTorrentFiles(dl.id, nextSelected);
+      useAppStore.getState().applyEventBatch({
+        progress: [],
+        events: [{ event: "download_updated", download: updated }],
+      });
+      setTorrentDetails((prev) =>
+        prev
+          ? {
+              ...prev,
+              files: prev.files.map((f) => ({
+                ...f,
+                selected: nextSelected.includes(f.file_id),
+              })),
+            }
+          : prev,
+      );
+    } catch (err) {
+      setErrorBanner(String(err));
+    }
+  };
 
   const copyUrl = async () => {
     try {
@@ -570,7 +768,52 @@ export function DetailPanel() {
               </dd>
             </>
           )}
+
+          {torrent && (
+            <>
+              <dt>Upload</dt>
+              <dd className="mono">
+                {uploadSpeed > 0 ? formatSpeed(uploadSpeed) : "0 B/s"} ·{" "}
+                {formatBytes(uploadedBytes)} · {liveRatio.toFixed(2)}x
+                {torrentDetails?.effective_seed_ratio !== null &&
+                torrentDetails?.effective_seed_ratio !== undefined
+                  ? ` / ${torrentDetails.effective_seed_ratio.toFixed(2)}x`
+                  : ""}
+              </dd>
+            </>
+          )}
         </dl>
+
+        {torrent && torrentDetails && torrentDetails.files.length > 0 && (
+          <div className="tray-files-box" aria-label="Torrent files">
+            <div className="tray-files-head">
+              <span>Files</span>
+              <span className="mono">
+                {torrentDetails.files.filter((f) => f.selected).length}/
+                {torrentDetails.files.length}
+              </span>
+            </div>
+            <div className="tray-files-list">
+              {torrentDetails.files.map((f) => (
+                <label key={f.file_id} className="tray-file-row">
+                  <input
+                    type="checkbox"
+                    checked={f.selected}
+                    onChange={(e) =>
+                      void handleToggleTorrentFile(f.file_id, e.target.checked)
+                    }
+                  />
+                  <span className="tray-file-path mono" title={f.path}>
+                    {f.path}
+                  </span>
+                  <span className="tray-file-size mono">
+                    {formatBytes(f.bytes_done)} / {formatBytes(f.size)}
+                  </span>
+                </label>
+              ))}
+            </div>
+          </div>
+        )}
       </div>
 
       <div className="tray-center">
@@ -611,7 +854,8 @@ export function DetailPanel() {
         <div className="tray-btn-stack">
           {(dl.status === "downloading" ||
             dl.status === "probing" ||
-            dl.status === "queued") && (
+            dl.status === "queued" ||
+            dl.status === "seeding") && (
             <button
               type="button"
               className="btn btn-primary"
@@ -620,6 +864,17 @@ export function DetailPanel() {
               }
             >
               Pause transfer
+            </button>
+          )}
+          {dl.status === "seeding" && typeof api.stopSeeding === "function" && (
+            <button
+              type="button"
+              className="btn"
+              onClick={() =>
+                void api.stopSeeding(dl.id).catch((e) => setErrorBanner(String(e)))
+              }
+            >
+              Stop seeding
             </button>
           )}
           {(dl.status === "paused" ||
@@ -709,6 +964,92 @@ export function DetailPanel() {
             ))}
           </select>
         </label>
+
+        {torrent && typeof api.setTorrentOptions === "function" && (
+          <div className="tray-torrent-controls">
+            <label className="tray-cap">
+              <span>Upload cap</span>
+              <select
+                aria-label="Torrent upload cap"
+                value={uploadLimitSelectVal}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  const nextLimit = val === "default" ? null : Number(val);
+                  void applyTorrentOptions(nextLimit, currentSeedPolicy);
+                }}
+              >
+                {!hasUploadPresetMatch && currentUploadLimit !== null && (
+                  <option value={String(currentUploadLimit)}>
+                    {formatSpeed(currentUploadLimit)}
+                  </option>
+                )}
+                {TORRENT_UPLOAD_PRESETS.map((p) => (
+                  <option key={p.value} value={p.value}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="tray-cap">
+              <span>Seed ratio</span>
+              <select
+                aria-label="Torrent seed ratio"
+                value={seedPolicySelectVal}
+                onChange={(e) => {
+                  const key = e.target.value;
+                  if (key === "custom") {
+                    setCustomSeedMode(true);
+                    return;
+                  }
+                  setCustomSeedMode(false);
+                  const nextPolicy = selectKeyToPolicy(key, customSeedInput);
+                  if (nextPolicy) {
+                    void applyTorrentOptions(currentUploadLimit, nextPolicy);
+                  }
+                }}
+              >
+                <option value="default">Global default</option>
+                <option value="disabled">0 (Stop)</option>
+                <option value="unlimited">Unlimited</option>
+                <option value="1.0">1.0</option>
+                <option value="1.5">1.5</option>
+                <option value="2.0">2.0</option>
+                <option value="custom">Custom</option>
+              </select>
+            </label>
+
+            {customSeedMode && (
+              <div className="tray-custom-seed-row">
+                <input
+                  type="number"
+                  aria-label="Custom torrent seed ratio"
+                  min={0}
+                  step="0.1"
+                  value={customSeedInput}
+                  onChange={(e) => setCustomSeedInput(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-compact"
+                  onClick={() => {
+                    const nextPolicy = selectKeyToPolicy("custom", customSeedInput);
+                    if (!nextPolicy) {
+                      pushToast({
+                        kind: "error",
+                        message: "Enter a valid non-negative seed ratio",
+                      });
+                      return;
+                    }
+                    void applyTorrentOptions(currentUploadLimit, nextPolicy);
+                  }}
+                >
+                  Apply
+                </button>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </footer>
   );

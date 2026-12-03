@@ -35,7 +35,7 @@ async function assertFileExists(baseDir, relPath) {
   }
 }
 
-async function validateCommon(targetDir, manifest, label) {
+async function validateCommon(targetDir, manifest, expectedVersion, label) {
   assert(
     manifest.manifest_version === 3,
     `${label}: manifest_version must be 3`,
@@ -49,12 +49,19 @@ async function validateCommon(targetDir, manifest, label) {
     `${label}: invalid version`,
   );
   assert(
+    manifest.version === expectedVersion,
+    `${label}: manifest version ${manifest.version} does not match package.json version ${expectedVersion}`,
+  );
+  assert(
     Array.isArray(manifest.permissions) &&
       manifest.permissions.includes("downloads") &&
       manifest.permissions.includes("cookies") &&
       manifest.permissions.includes("nativeMessaging") &&
       manifest.permissions.includes("storage") &&
-      manifest.permissions.includes("contextMenus"),
+      manifest.permissions.includes("contextMenus") &&
+      manifest.permissions.includes("scripting") &&
+      manifest.permissions.includes("activeTab") &&
+      manifest.permissions.includes("alarms"),
     `${label}: missing required permissions`,
   );
 
@@ -72,6 +79,11 @@ async function validateCommon(targetDir, manifest, label) {
 }
 
 async function main() {
+  const pkg = JSON.parse(
+    await readFile(path.join(rootDir, "package.json"), "utf8"),
+  );
+  const expectedVersion = pkg.version;
+
   const chromeDir = path.join(rootDir, "dist/chrome");
   const firefoxDir = path.join(rootDir, "dist/firefox");
 
@@ -82,7 +94,7 @@ async function main() {
     await readFile(path.join(firefoxDir, "manifest.json"), "utf8"),
   );
 
-  await validateCommon(chromeDir, chromeManifest, "chrome");
+  await validateCommon(chromeDir, chromeManifest, expectedVersion, "chrome");
   assert(
     typeof chromeManifest.background?.service_worker === "string",
     "chrome: background.service_worker is required",
@@ -102,7 +114,7 @@ async function main() {
     "chrome: must not contain browser_specific_settings",
   );
 
-  await validateCommon(firefoxDir, firefoxManifest, "firefox");
+  await validateCommon(firefoxDir, firefoxManifest, expectedVersion, "firefox");
   assert(
     Array.isArray(firefoxManifest.background?.scripts) &&
       firefoxManifest.background.scripts.length > 0,

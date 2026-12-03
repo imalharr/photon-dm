@@ -223,4 +223,39 @@ describe("SettingsView", () => {
       );
     });
   });
+
+  it("saves BitTorrent global upload limit and default seeding ratio", async () => {
+    const user = userEvent.setup();
+    render(<SettingsView />);
+
+    const uploadInput = screen.getByLabelText("Global upload speed limit");
+    await user.clear(uploadInput);
+    await user.type(uploadInput, "512");
+
+    await user.selectOptions(
+      screen.getByLabelText("Default seeding ratio"),
+      "1.5",
+    );
+
+    await waitFor(() => {
+      expect(mockUpdateSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          torrent_global_upload_limit: 512 * 1024,
+          torrent_default_seed_ratio: 1.5,
+        }),
+      );
+    });
+
+    await user.selectOptions(
+      screen.getByLabelText("Default seeding ratio"),
+      "unlimited",
+    );
+    await waitFor(() => {
+      expect(mockUpdateSettings).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          torrent_default_seed_ratio: null,
+        }),
+      );
+    });
+  });
 });

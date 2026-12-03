@@ -6,8 +6,9 @@ use std::process::Command;
 use futures_util::future::join_all;
 use photon_core::{
     AddDownloadRequest, BandwidthYieldStatus, Category, DownloadFilter, DownloadRecord,
-    DownloadState, MediaProbeInfo, PostAction, ProbeInfo, QueueRecord, QueueUpdate,
-    SpeedLimitTarget, YtdlpStatus,
+    DownloadState, MediaProbeInfo, PostAction, ProbeInfo, QueueRecord, QueueUpdate, RoutingRule,
+    RoutingRuleInput, SeedRatioPolicy, SpeedLimitTarget, TorrentDetails, TorrentMetadataPreview,
+    YtdlpStatus,
 };
 use serde::{Deserialize, Serialize};
 use tauri::State;
@@ -45,6 +46,29 @@ pub struct AddDownloadInput {
     /// Optional `yt-dlp` format selector to download via external `yt-dlp`.
     #[serde(default)]
     pub ytdlp_format: Option<String>,
+    /// Optional selective file indices for multi-file torrents.
+    #[serde(default)]
+    pub torrent_only_files: Option<Vec<usize>>,
+    /// Optional per-torrent upload speed cap (`None` = inherit global, `Some(0)` = unlimited).
+    #[serde(default)]
+    pub torrent_upload_limit: Option<u64>,
+    /// Optional per-torrent seeding ratio policy.
+    #[serde(default)]
+    pub torrent_seed_policy: Option<SeedRatioPolicy>,
+    /// Optional per-download download speed cap in bytes/sec.
+    #[serde(default)]
+    pub speed_limit: Option<u64>,
+}
+
+/// Input payload for updating per-torrent upload cap and seeding ratio policy.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TorrentOptionsInput {
+    /// Download ID.
+    pub id: String,
+    /// `None` = follow global upload cap, `Some(0)` = unlimited override, `Some(bps)` = per-torrent cap.
+    pub upload_limit: Option<u64>,
+    /// Explicit per-torrent seeding policy (`default`, `disabled`, `unlimited`, `ratio`).
+    pub seed_policy: SeedRatioPolicy,
 }
 
 /// Result of probing a single URL in the Add Download dialog.
@@ -210,6 +234,10 @@ pub fn svc_add_downloads(
             start_paused: item.start_paused,
             mirror_urls: item.mirror_urls,
             ytdlp_format: item.ytdlp_format,
+            torrent_only_files: item.torrent_only_files,
+            torrent_upload_limit: item.torrent_upload_limit,
+            torrent_seed_policy: item.torrent_seed_policy.unwrap_or_default(),
+            speed_limit: item.speed_limit,
             ..AddDownloadRequest::default()
         };
         let record = state.manager.add_download(req).map_err(|e| e.to_string())?;
@@ -318,6 +346,99 @@ pub fn svc_read_urls_from_file(path: &Path) -> Result<Vec<String>, String> {
     }
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read text file: {e}"))?;
     Ok(parse_urls_from_text(&text))
+}
+
+/// Previews `.torrent` or `magnet:` metadata without adding it to the session.
+pub async fn svc_probe_torrent(
+    state: &AppState,
+    source: String,
+) -> Result<TorrentMetadataPreview, String> {
+    state
+        .manager
+        .probe_torrent(&source)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Returns per-file progress and seeding/upload stats for a torrent download.
+pub async fn svc_get_torrent_details(
+    state: &AppState,
+    id: String,
+) -> Result<TorrentDetails, String> {
+    state
+        .manager
+        .get_torrent_details(&id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Updates selective file picking (`only_files`) for a torrent download.
+pub async fn svc_set_torrent_files(
+    state: &AppState,
+    id: String,
+    only_files: Vec<usize>,
+) -> Result<DownloadRecord, String> {
+    state
+        .manager
+        .set_torrent_files(&id, only_files)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Updates per-torrent upload speed cap and seeding ratio policy.
+pub async fn svc_set_torrent_options(
+    state: &AppState,
+    input: TorrentOptionsInput,
+) -> Result<DownloadRecord, String> {
+    state
+        .manager
+        .set_torrent_options(&input.id, input.upload_limit, input.seed_policy)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Stops seeding an active seeding torrent and transitions it to `Completed`.
+pub fn svc_stop_seeding(state: &AppState, id: String) -> Result<(), String> {
+    state.manager.stop_seeding(&id).map_err(|e| e.to_string())
+}
+
+/// Lists all persisted smart routing rules ordered by priority descending.
+pub fn svc_list_routing_rules(state: &AppState) -> Result<Vec<RoutingRule>, String> {
+    state
+        .manager
+        .list_routing_rules()
+        .map_err(|e| e.to_string())
+}
+
+/// Creates a new smart routing rule.
+pub fn svc_create_routing_rule(
+    state: &AppState,
+    input: RoutingRuleInput,
+) -> Result<RoutingRule, String> {
+    state
+        .manager
+        .create_routing_rule(input)
+        .map_err(|e| e.to_string())
+}
+
+/// Updates an existing smart routing rule.
+pub fn svc_update_routing_rule(
+    state: &AppState,
+    id: String,
+    input: RoutingRuleInput,
+) -> Result<RoutingRule, String> {
+    state
+        .manager
+        .update_routing_rule(&id, input)
+        .map_err(|e| e.to_string())
+}
+
+/// Deletes a smart routing rule by ID.
+pub fn svc_delete_routing_rule(state: &AppState, id: String) -> Result<(), String> {
+    state
+        .manager
+        .delete_routing_rule(&id)
+        .map_err(|e| e.to_string())
 }
 
 // ---- Tauri command wrappers ----
@@ -599,6 +720,71 @@ pub async fn stream_torrent_video(
     Ok(info)
 }
 
+#[tauri::command]
+pub async fn probe_torrent(
+    state: State<'_, AppState>,
+    source: String,
+) -> Result<TorrentMetadataPreview, String> {
+    svc_probe_torrent(&state, source).await
+}
+
+#[tauri::command]
+pub async fn get_torrent_details(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<TorrentDetails, String> {
+    svc_get_torrent_details(&state, id).await
+}
+
+#[tauri::command]
+pub async fn set_torrent_files(
+    state: State<'_, AppState>,
+    id: String,
+    only_files: Vec<usize>,
+) -> Result<DownloadRecord, String> {
+    svc_set_torrent_files(&state, id, only_files).await
+}
+
+#[tauri::command]
+pub async fn set_torrent_options(
+    state: State<'_, AppState>,
+    input: TorrentOptionsInput,
+) -> Result<DownloadRecord, String> {
+    svc_set_torrent_options(&state, input).await
+}
+
+#[tauri::command]
+pub fn stop_seeding(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    svc_stop_seeding(&state, id)
+}
+
+#[tauri::command]
+pub fn list_routing_rules(state: State<'_, AppState>) -> Result<Vec<RoutingRule>, String> {
+    svc_list_routing_rules(&state)
+}
+
+#[tauri::command]
+pub fn create_routing_rule(
+    state: State<'_, AppState>,
+    input: RoutingRuleInput,
+) -> Result<RoutingRule, String> {
+    svc_create_routing_rule(&state, input)
+}
+
+#[tauri::command]
+pub fn update_routing_rule(
+    state: State<'_, AppState>,
+    id: String,
+    input: RoutingRuleInput,
+) -> Result<RoutingRule, String> {
+    svc_update_routing_rule(&state, id, input)
+}
+
+#[tauri::command]
+pub fn delete_routing_rule(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    svc_delete_routing_rule(&state, id)
+}
+
 #[cfg(test)]
 mod tests {
     use photon_core::{CoreConfig, DAYS_ALL, Manager};
@@ -670,6 +856,10 @@ mod tests {
                     start_paused: true,
                     mirror_urls: Vec::new(),
                     ytdlp_format: None,
+                    torrent_only_files: None,
+                    torrent_upload_limit: None,
+                    torrent_seed_policy: None,
+                    speed_limit: None,
                 },
                 AddDownloadInput {
                     url: "https://example.com/doc.pdf".to_owned(),
@@ -684,6 +874,10 @@ mod tests {
                     start_paused: false,
                     mirror_urls: Vec::new(),
                     ytdlp_format: None,
+                    torrent_only_files: None,
+                    torrent_upload_limit: None,
+                    torrent_seed_policy: None,
+                    speed_limit: None,
                 },
             ],
         )
@@ -872,5 +1066,163 @@ mod tests {
         assert_eq!(bad.url, bad_url);
         assert!(bad.info.is_none());
         assert!(bad.error.is_some());
+    }
+
+    #[test]
+    fn settings_roundtrip_persists_torrent_fields() {
+        let (_tmp, state) = test_state();
+        let mut settings = svc_get_settings(&state);
+        assert_eq!(settings.torrent_global_upload_limit, 0);
+        assert_eq!(settings.torrent_default_seed_ratio, Some(0.0));
+
+        settings.torrent_global_upload_limit = 512_000;
+        settings.torrent_default_seed_ratio = Some(1.5);
+        let saved = svc_update_settings(&state, settings).expect("save settings");
+        assert_eq!(saved.torrent_global_upload_limit, 512_000);
+        assert_eq!(saved.torrent_default_seed_ratio, Some(1.5));
+
+        let mut unlimited = saved;
+        unlimited.torrent_default_seed_ratio = None;
+        let saved_unlimited = svc_update_settings(&state, unlimited).expect("save unlimited");
+        assert_eq!(saved_unlimited.torrent_default_seed_ratio, None);
+    }
+
+    #[tokio::test]
+    async fn torrent_options_details_and_routing_rules_work() {
+        let (tmp, state) = test_state();
+        let rule_dir = tmp.path().join("iso-downloads");
+        std::fs::create_dir_all(&rule_dir).expect("rule dir");
+
+        let rule = svc_create_routing_rule(
+            &state,
+            RoutingRuleInput {
+                name: "Linux ISOs".to_owned(),
+                enabled: true,
+                priority: 10,
+                domain_pattern: Some("mirrors.example.org".to_owned()),
+                filename_pattern: Some("*.iso".to_owned()),
+                target_dir: Some(rule_dir.clone()),
+                target_queue_id: None,
+                speed_limit_bps: Some(2_000_000),
+            },
+        )
+        .expect("create routing rule");
+
+        let listed = svc_list_routing_rules(&state).expect("list routing rules");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, rule.id);
+
+        let added = svc_add_downloads(
+            &state,
+            vec![AddDownloadInput {
+                url: "https://mirrors.example.org/ubuntu-24.04.iso".to_owned(),
+                dir: None,
+                filename_hint: None,
+                size_hint: None,
+                queue_id: None,
+                category: None,
+                headers: Vec::new(),
+                checksum_expected: None,
+                max_connections: None,
+                start_paused: true,
+                mirror_urls: Vec::new(),
+                ytdlp_format: None,
+                torrent_only_files: None,
+                torrent_upload_limit: None,
+                torrent_seed_policy: None,
+                speed_limit: None,
+            }],
+        )
+        .expect("routed download");
+        assert_eq!(added[0].dir, rule_dir);
+        assert_eq!(added[0].speed_limit, Some(2_000_000));
+
+        let updated_rule = svc_update_routing_rule(
+            &state,
+            rule.id.clone(),
+            RoutingRuleInput {
+                name: "Updated ISOs".to_owned(),
+                enabled: false,
+                priority: 20,
+                domain_pattern: Some("*.example.org".to_owned()),
+                filename_pattern: None,
+                target_dir: Some(rule_dir),
+                target_queue_id: None,
+                speed_limit_bps: Some(1_000_000),
+            },
+        )
+        .expect("update routing rule");
+        assert_eq!(updated_rule.name, "Updated ISOs");
+        assert!(!updated_rule.enabled);
+
+        svc_delete_routing_rule(&state, rule.id).expect("delete routing rule");
+        assert!(
+            svc_list_routing_rules(&state)
+                .expect("list empty")
+                .is_empty()
+        );
+
+        let torrent = svc_add_downloads(
+            &state,
+            vec![AddDownloadInput {
+                url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=test-pack"
+                    .to_owned(),
+                dir: None,
+                filename_hint: None,
+                size_hint: None,
+                queue_id: None,
+                category: None,
+                headers: Vec::new(),
+                checksum_expected: None,
+                max_connections: None,
+                start_paused: true,
+                mirror_urls: Vec::new(),
+                ytdlp_format: None,
+                torrent_only_files: Some(vec![0, 2]),
+                torrent_upload_limit: Some(256_000),
+                torrent_seed_policy: Some(SeedRatioPolicy::Ratio { value: 1.5 }),
+                speed_limit: Some(512_000),
+            }],
+        )
+        .expect("add torrent");
+        assert_eq!(torrent[0].torrent_only_files, Some(vec![0, 2]));
+        assert_eq!(torrent[0].torrent_upload_limit, Some(256_000));
+        assert_eq!(
+            torrent[0].torrent_seed_policy,
+            SeedRatioPolicy::Ratio { value: 1.5 }
+        );
+        assert_eq!(torrent[0].speed_limit, Some(512_000));
+
+        let updated_torrent = svc_set_torrent_options(
+            &state,
+            TorrentOptionsInput {
+                id: torrent[0].id.clone(),
+                upload_limit: Some(0),
+                seed_policy: SeedRatioPolicy::Unlimited,
+            },
+        )
+        .await
+        .expect("set_torrent_options");
+        assert_eq!(updated_torrent.torrent_upload_limit, Some(0));
+        assert_eq!(
+            updated_torrent.torrent_seed_policy,
+            SeedRatioPolicy::Unlimited
+        );
+
+        let details = svc_get_torrent_details(&state, torrent[0].id.clone())
+            .await
+            .expect("get_torrent_details");
+        assert_eq!(details.id, torrent[0].id);
+        assert_eq!(details.upload_limit_bps, Some(0));
+        assert_eq!(details.seed_policy, SeedRatioPolicy::Unlimited);
+
+        let updated_files = svc_set_torrent_files(&state, torrent[0].id.clone(), vec![1])
+            .await
+            .expect("set_torrent_files");
+        assert_eq!(updated_files.torrent_only_files, Some(vec![1]));
+
+        let err = svc_stop_seeding(&state, torrent[0].id.clone())
+            .expect_err("paused torrent cannot stop_seeding");
+        assert!(!err.is_empty());
     }
 }

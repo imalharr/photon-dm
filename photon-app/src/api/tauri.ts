@@ -13,6 +13,11 @@ import type {
   PostAction,
   ProbeUrlOutcome,
   QueueRecord,
+  RoutingRule,
+  RoutingRuleInput,
+  TorrentDetails,
+  TorrentMetadataPreview,
+  TorrentOptionsInput,
   TorrentStreamInfo,
   YtdlpStatus,
 } from "../types";
@@ -89,6 +94,24 @@ export const api = {
     invoke<BandwidthYieldStatus>("get_bandwidth_yield_status"),
   detectYtdlp: () => invoke<YtdlpStatus>("detect_ytdlp"),
   probeMediaUrl: (url: string) => invoke<MediaProbeInfo>("probe_media_url", { url }),
+
+  probeTorrent: (source: string) =>
+    invoke<TorrentMetadataPreview>("probe_torrent", { source }),
+  getTorrentDetails: (id: string) =>
+    invoke<TorrentDetails>("get_torrent_details", { id }),
+  setTorrentFiles: (id: string, onlyFiles: number[]) =>
+    invoke<DownloadRecord>("set_torrent_files", { id, onlyFiles }),
+  setTorrentOptions: (input: TorrentOptionsInput) =>
+    invoke<DownloadRecord>("set_torrent_options", { input }),
+  stopSeeding: (id: string) => invoke<void>("stop_seeding", { id }),
+
+  listRoutingRules: () => invoke<RoutingRule[]>("list_routing_rules"),
+  createRoutingRule: (input: RoutingRuleInput) =>
+    invoke<RoutingRule>("create_routing_rule", { input }),
+  updateRoutingRule: (id: string, input: RoutingRuleInput) =>
+    invoke<RoutingRule>("update_routing_rule", { id, input }),
+  deleteRoutingRule: (id: string) =>
+    invoke<void>("delete_routing_rule", { id }),
 
   pickExecutable: async (defaultPath?: string): Promise<string | null> => {
     if (!isTauriRuntime()) return null;

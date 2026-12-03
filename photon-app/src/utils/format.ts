@@ -76,7 +76,11 @@ export function fullSavePath(dl: DownloadRecord): string {
 }
 
 export function progressPercent(dl: DownloadRecord): number {
-  if (dl.status === "completed" || dl.status === "verified") {
+  if (
+    dl.status === "completed" ||
+    dl.status === "verified" ||
+    dl.status === "seeding"
+  ) {
     return 100;
   }
   if (!dl.size || dl.size <= 0) {
@@ -93,6 +97,8 @@ export function statusLabel(status: DownloadState): string {
       return "Probing";
     case "downloading":
       return "Downloading";
+    case "seeding":
+      return "Seeding";
     case "paused":
       return "Paused";
     case "completed":
@@ -113,9 +119,30 @@ export function statusLabel(status: DownloadState): string {
 const VIDEO_EXTENSIONS =
   /\.(mp4|mkv|webm|avi|mov|m4v|wmv|flv|ts|m2ts|mpg|mpeg|ogv)(?:$|[?#])/i;
 
+export function isTorrentInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("magnet:")) return true;
+  if (!trimmed.includes("://") && /\.torrent$/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol === "http:" ||
+        parsed.protocol === "https:" ||
+        parsed.protocol === "file:") &&
+      /\.torrent$/i.test(parsed.pathname)
+    ) {
+      return true;
+    }
+  } catch {
+    // Ignore parse errors
+  }
+  return false;
+}
+
 export function isTorrentDownload(dl: DownloadRecord): boolean {
-  const urlLower = dl.url.trim().toLowerCase();
-  if (urlLower.startsWith("magnet:") || urlLower.endsWith(".torrent")) {
+  if (isTorrentInput(dl.url)) {
     return true;
   }
   return Boolean(dl.filename && dl.filename.toLowerCase().endsWith(".torrent"));
@@ -132,7 +159,9 @@ export function canStreamTorrentVideo(dl: DownloadRecord): boolean {
   return (
     isTorrentDownload(dl) &&
     isVideoDownload(dl) &&
-    (dl.status === "downloading" || dl.status === "completed")
+    (dl.status === "downloading" ||
+      dl.status === "seeding" ||
+      dl.status === "completed")
   );
 }
 

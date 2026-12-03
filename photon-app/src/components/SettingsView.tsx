@@ -17,11 +17,39 @@ import {
   speedInputToBps,
   type SpeedInputState,
 } from "../utils/speed";
+import { RoutingRulesSection } from "./RoutingRulesSection";
 import { SpeedLimitField } from "./SpeedLimitField";
 import { ToggleSwitch } from "./ToggleSwitch";
 
 const MIN_YIELD_BPS = 64 * 1024;
 const DEFAULT_YIELD_BPS = 1_048_576;
+
+function inferSeedRatioState(ratio: number | null | undefined): {
+  preset: string;
+  custom: string;
+} {
+  if (ratio === null) {
+    return { preset: "unlimited", custom: "1.5" };
+  }
+  if (ratio === undefined || !Number.isFinite(ratio) || ratio <= 0) {
+    return { preset: "0", custom: "1.5" };
+  }
+  if (ratio === 1) return { preset: "1.0", custom: "1.0" };
+  if (ratio === 1.5) return { preset: "1.5", custom: "1.5" };
+  if (ratio === 2) return { preset: "2.0", custom: "2.0" };
+  return { preset: "custom", custom: String(ratio) };
+}
+
+function seedRatioFromPreset(preset: string, customRaw: string): number | null {
+  if (preset === "unlimited") return null;
+  if (preset === "0") return 0;
+  if (preset === "1.0") return 1.0;
+  if (preset === "1.5") return 1.5;
+  if (preset === "2.0") return 2.0;
+  const parsed = Number(customRaw);
+  if (!Number.isFinite(parsed) || parsed < 0) return 0;
+  return parsed;
+}
 
 export function SettingsView() {
   const settings = useAppStore((s) => s.settings);
@@ -53,6 +81,24 @@ export function SettingsView() {
   const [yieldProcessesText, setYieldProcessesText] = useState(
     settings ? (settings.bandwidth_yield_processes ?? []).join(", ") : "",
   );
+  const [torrentUploadInput, setTorrentUploadInput] = useState<SpeedInputState>(() =>
+    settings
+      ? inferSpeedInput(settings.torrent_global_upload_limit ?? 0)
+      : { value: 0, unit: "kib" },
+  );
+  const [torrentUploadBps, setTorrentUploadBps] = useState<number>(
+    settings ? (settings.torrent_global_upload_limit ?? 0) : 0,
+  );
+  const initialSeedState = inferSeedRatioState(
+    settings ? settings.torrent_default_seed_ratio : 0,
+  );
+  const [seedRatioPreset, setSeedRatioPreset] = useState(initialSeedState.preset);
+  const [seedRatioCustom, setSeedRatioCustom] = useState(initialSeedState.custom);
+  const [defaultSeedRatio, setDefaultSeedRatio] = useState<number | null>(
+    settings && settings.torrent_default_seed_ratio !== undefined
+      ? settings.torrent_default_seed_ratio
+      : 0,
+  );
   const [categoriesOpen, setCategoriesOpen] = useState(false);
   const [checkingYtdlp, setCheckingYtdlp] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -68,12 +114,16 @@ export function SettingsView() {
     globalSpeedBps,
     yieldSpeedBps,
     yieldProcessesText,
+    torrentUploadBps,
+    defaultSeedRatio,
   });
   latestRef.current = {
     draft,
     globalSpeedBps,
     yieldSpeedBps,
     yieldProcessesText,
+    torrentUploadBps,
+    defaultSeedRatio,
   };
 
   useEffect(() => {
@@ -86,6 +136,17 @@ export function SettingsView() {
       setYieldInput(inferSpeedInput(rawYieldBps));
       setYieldSpeedBps(rawYieldBps);
       setYieldProcessesText((settings.bandwidth_yield_processes ?? []).join(", "));
+      const rawTorrentUpload = settings.torrent_global_upload_limit ?? 0;
+      setTorrentUploadInput(inferSpeedInput(rawTorrentUpload));
+      setTorrentUploadBps(rawTorrentUpload);
+      const nextSeed = inferSeedRatioState(settings.torrent_default_seed_ratio);
+      setSeedRatioPreset(nextSeed.preset);
+      setSeedRatioCustom(nextSeed.custom);
+      setDefaultSeedRatio(
+        settings.torrent_default_seed_ratio !== undefined
+          ? settings.torrent_default_seed_ratio
+          : 0,
+      );
     }
   }, [settings]);
 
@@ -107,6 +168,8 @@ export function SettingsView() {
       nextYieldBps: number,
       nextYieldProcs: string,
       shouldRefreshYtdlp = false,
+      nextTorrentUploadBps = latestRef.current.torrentUploadBps,
+      nextDefaultSeedRatio = latestRef.current.defaultSeedRatio,
     ) => {
       if (debounceRef.current) {
         clearTimeout(debounceRef.current);
@@ -124,6 +187,15 @@ export function SettingsView() {
         const safeYieldBps = Number.isFinite(nextYieldBps)
           ? Math.max(MIN_YIELD_BPS, Math.round(nextYieldBps))
           : DEFAULT_YIELD_BPS;
+        const safeTorrentUploadBps = Number.isFinite(nextTorrentUploadBps)
+          ? Math.max(0, Math.round(nextTorrentUploadBps))
+          : 0;
+        const safeSeedRatio =
+          nextDefaultSeedRatio === null
+            ? null
+            : Number.isFinite(nextDefaultSeedRatio) && nextDefaultSeedRatio >= 0
+              ? nextDefaultSeedRatio
+              : 0;
         const yieldProcesses = nextYieldProcs
           .split(",")
           .map((s) => s.trim())
@@ -136,6 +208,8 @@ export function SettingsView() {
           bandwidth_yield_limit_bps: safeYieldBps,
           bandwidth_yield_processes: yieldProcesses,
           ytdlp_path: ytdlpPath,
+          torrent_global_upload_limit: safeTorrentUploadBps,
+          torrent_default_seed_ratio: safeSeedRatio,
           language: "en",
         };
         const saved = await api.updateSettings(payload);
@@ -164,6 +238,8 @@ export function SettingsView() {
       nextYieldBps: number,
       nextYieldProcs: string,
       shouldRefreshYtdlp = false,
+      nextTorrentUploadBps = latestRef.current.torrentUploadBps,
+      nextDefaultSeedRatio = latestRef.current.defaultSeedRatio,
     ) => {
       if (debounceRef.current) clearTimeout(debounceRef.current);
       debounceRef.current = setTimeout(() => {
@@ -173,6 +249,8 @@ export function SettingsView() {
           nextYieldBps,
           nextYieldProcs,
           shouldRefreshYtdlp,
+          nextTorrentUploadBps,
+          nextDefaultSeedRatio,
         );
       }, 280);
     },
@@ -186,8 +264,10 @@ export function SettingsView() {
       globalSpeedBps: gs,
       yieldSpeedBps: ys,
       yieldProcessesText: yp,
+      torrentUploadBps: tu,
+      defaultSeedRatio: sr,
     } = latestRef.current;
-    void persistNow(d, gs, ys, yp, false);
+    void persistNow(d, gs, ys, yp, false, tu, sr);
   };
 
   if (!draft) {
@@ -584,6 +664,150 @@ export function SettingsView() {
               : "Your saved global speed cap is never overwritten and restores automatically when the session ends."}
           </div>
         </section>
+
+        <section className="settings-section">
+          <h2>BitTorrent</h2>
+
+          <div className="form-row">
+            <div className="form-field">
+              <SpeedLimitField
+                id="set-torrent-upload"
+                label="Global upload speed limit"
+                unitAriaLabel="Speed unit for global upload limit"
+                bytesPerSec={torrentUploadBps}
+                unit={torrentUploadInput.unit}
+                value={torrentUploadInput.value}
+                minBps={0}
+                presets={CAP_SPEED_PRESETS}
+                onValueChange={(nextValue, nextBps) => {
+                  setTorrentUploadInput((prev) => ({ ...prev, value: nextValue }));
+                  setTorrentUploadBps(nextBps);
+                  latestRef.current.torrentUploadBps = nextBps;
+                  schedulePersist(
+                    draft,
+                    globalSpeedBps,
+                    yieldSpeedBps,
+                    yieldProcessesText,
+                    false,
+                    nextBps,
+                    defaultSeedRatio,
+                  );
+                }}
+                onUnitChange={(nextUnit, nextValue) => {
+                  const nextBps = speedInputToBps(nextValue, nextUnit, 0);
+                  setTorrentUploadInput({ value: nextValue, unit: nextUnit });
+                  setTorrentUploadBps(nextBps);
+                  latestRef.current.torrentUploadBps = nextBps;
+                  void persistNow(
+                    draft,
+                    globalSpeedBps,
+                    yieldSpeedBps,
+                    yieldProcessesText,
+                    false,
+                    nextBps,
+                    defaultSeedRatio,
+                  );
+                }}
+                onPresetSelect={(nextValue, nextUnit, nextBps) => {
+                  setTorrentUploadInput({ value: nextValue, unit: nextUnit });
+                  setTorrentUploadBps(nextBps);
+                  latestRef.current.torrentUploadBps = nextBps;
+                  void persistNow(
+                    draft,
+                    globalSpeedBps,
+                    yieldSpeedBps,
+                    yieldProcessesText,
+                    false,
+                    nextBps,
+                    defaultSeedRatio,
+                  );
+                }}
+                onBlur={flushPending}
+              />
+            </div>
+
+            <div className="form-field">
+              <label htmlFor="set-torrent-seed-ratio">Default seeding ratio</label>
+              <select
+                id="set-torrent-seed-ratio"
+                value={seedRatioPreset}
+                onChange={(e) => {
+                  const nextPreset = e.target.value;
+                  setSeedRatioPreset(nextPreset);
+                  if (nextPreset === "custom") {
+                    const parsed = Number(seedRatioCustom);
+                    const nextRatio =
+                      Number.isFinite(parsed) && parsed >= 0 ? parsed : 1.5;
+                    setDefaultSeedRatio(nextRatio);
+                    latestRef.current.defaultSeedRatio = nextRatio;
+                    void persistNow(
+                      draft,
+                      globalSpeedBps,
+                      yieldSpeedBps,
+                      yieldProcessesText,
+                      false,
+                      torrentUploadBps,
+                      nextRatio,
+                    );
+                    return;
+                  }
+                  const nextRatio = seedRatioFromPreset(nextPreset, seedRatioCustom);
+                  setDefaultSeedRatio(nextRatio);
+                  latestRef.current.defaultSeedRatio = nextRatio;
+                  void persistNow(
+                    draft,
+                    globalSpeedBps,
+                    yieldSpeedBps,
+                    yieldProcessesText,
+                    false,
+                    torrentUploadBps,
+                    nextRatio,
+                  );
+                }}
+              >
+                <option value="0">0 (Stop on completion)</option>
+                <option value="1.0">1.0</option>
+                <option value="1.5">1.5</option>
+                <option value="2.0">2.0</option>
+                <option value="unlimited">Unlimited</option>
+                <option value="custom">Custom</option>
+              </select>
+              {seedRatioPreset === "custom" && (
+                <input
+                  id="set-torrent-seed-custom"
+                  aria-label="Custom default seeding ratio"
+                  type="number"
+                  min={0}
+                  step="0.1"
+                  value={seedRatioCustom}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setSeedRatioCustom(raw);
+                    const parsed = Number(raw);
+                    if (!Number.isFinite(parsed) || parsed < 0) return;
+                    setDefaultSeedRatio(parsed);
+                    latestRef.current.defaultSeedRatio = parsed;
+                    schedulePersist(
+                      draft,
+                      globalSpeedBps,
+                      yieldSpeedBps,
+                      yieldProcessesText,
+                      false,
+                      torrentUploadBps,
+                      parsed,
+                    );
+                  }}
+                  onBlur={flushPending}
+                />
+              )}
+              <span className="settings-hint">
+                Controls how long completed torrents seed by default.
+              </span>
+            </div>
+          </div>
+        </section>
+
+        <RoutingRulesSection />
 
         <section className="settings-section">
           <h2>External media downloader (yt-dlp)</h2>

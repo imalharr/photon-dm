@@ -52,6 +52,7 @@ fn main() {
                 queue_id: None,
                 checksum: None,
                 mime_type: None,
+                ytdlp_format: None,
             })
             .collect();
         requests.push(IpcRequest::Focus);

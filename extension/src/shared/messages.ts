@@ -1,8 +1,11 @@
 import type {
+  BatchAddItem,
   CookieEntry,
+  HostAddBatchMessage,
   HostAddMessage,
   HostHelloMessage,
   HostPingMessage,
+  HostStatusMessage,
 } from "./types.js";
 
 export function buildHelloMessage(): HostHelloMessage {
@@ -11,6 +14,10 @@ export function buildHelloMessage(): HostHelloMessage {
 
 export function buildPingMessage(): HostPingMessage {
   return { type: "ping" };
+}
+
+export function buildStatusMessage(): HostStatusMessage {
+  return { type: "status" };
 }
 
 export function formatCookieHeader(cookies: CookieEntry[]): string | undefined {
@@ -44,32 +51,32 @@ export interface BuildAddInput {
   filename?: string;
   size?: number;
   mime?: string;
+  ytdlpFormat?: string;
 }
 
-export function buildAddMessage(input: BuildAddInput): HostAddMessage {
-  const msg: HostAddMessage = {
-    type: "add",
+export function buildBatchAddItem(input: BuildAddInput): BatchAddItem {
+  const item: BatchAddItem = {
     url: input.url.trim(),
   };
 
   if (input.referrer && input.referrer.trim().length > 0) {
-    msg.referrer = input.referrer.trim();
+    item.referrer = input.referrer.trim();
   }
 
   if (input.cookies && input.cookies.length > 0) {
     const header = formatCookieHeader(input.cookies);
     if (header) {
-      msg.cookies = header;
+      item.cookies = header;
     }
   }
 
   if (input.userAgent && input.userAgent.trim().length > 0) {
-    msg.user_agent = input.userAgent.trim();
+    item.user_agent = input.userAgent.trim();
   }
 
   const filename = sanitizeFilenameHint(input.filename);
   if (filename) {
-    msg.filename = filename;
+    item.filename = filename;
   }
 
   if (
@@ -77,12 +84,34 @@ export function buildAddMessage(input: BuildAddInput): HostAddMessage {
     Number.isFinite(input.size) &&
     input.size >= 0
   ) {
-    msg.size = Math.floor(input.size);
+    item.size = Math.floor(input.size);
   }
 
   if (input.mime && input.mime.trim().length > 0) {
-    msg.mime = input.mime.trim();
+    item.mime = input.mime.trim();
   }
 
-  return msg;
+  if (input.ytdlpFormat && input.ytdlpFormat.trim().length > 0) {
+    item.ytdlp_format = input.ytdlpFormat.trim();
+  }
+
+  return item;
+}
+
+export function buildAddMessage(input: BuildAddInput): HostAddMessage {
+  return {
+    type: "add",
+    ...buildBatchAddItem(input),
+  };
+}
+
+export function buildAddBatchMessage(
+  items: BuildAddInput[],
+): HostAddBatchMessage {
+  return {
+    type: "add_batch",
+    items: items
+      .filter((item) => item.url.trim().length > 0)
+      .map((item) => buildBatchAddItem(item)),
+  };
 }

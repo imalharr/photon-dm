@@ -256,13 +256,18 @@ export function DownloadsTable() {
               const pct = progressPercent(dl);
               const metrics = metricsById[dl.id];
               const speed = metrics?.speed_bps ?? 0;
+              const uploadSpeed = metrics?.upload_speed_bps ?? 0;
+              const uploadedBytes = metrics?.uploaded_bytes ?? dl.uploaded_bytes ?? 0;
+              const downloadedBasis = Math.max(dl.size ?? 0, dl.bytes_done, 1);
+              const seedRatio = uploadedBytes / downloadedBasis;
               const conns = metrics?.active_connections ?? 0;
               const torrent = isTorrentDownload(dl);
               const qName = queueNameById.get(dl.queue_id) ?? "Default";
               const isFinished =
                 dl.status === "completed" ||
                 dl.status === "verified" ||
-                dl.status === "checksum_mismatch";
+                dl.status === "checksum_mismatch" ||
+                dl.status === "seeding";
               const isOk = dl.status === "completed" || dl.status === "verified";
               const isErr =
                 dl.status === "failed" ||
@@ -277,11 +282,22 @@ export function DownloadsTable() {
               const canPause =
                 dl.status === "downloading" ||
                 dl.status === "probing" ||
-                dl.status === "queued";
+                dl.status === "queued" ||
+                dl.status === "seeding";
               const canResume =
                 dl.status === "paused" ||
                 dl.status === "failed" ||
                 dl.status === "auth_required";
+              const rateDisplay =
+                dl.status === "seeding"
+                  ? uploadSpeed > 0
+                    ? `↑ ${formatSpeed(uploadSpeed)}`
+                    : "—"
+                  : speed > 0
+                    ? formatSpeed(speed)
+                    : "—";
+              const rateActive =
+                dl.status === "seeding" ? uploadSpeed > 0 : speed > 0;
 
               return (
                 <div
@@ -405,6 +421,13 @@ export function DownloadsTable() {
                           </span>
                         ) : (
                           <>
+                            {dl.status === "seeding" && (
+                              <span className="mono row-sub-seeding">
+                                Seeding · ↑{" "}
+                                {uploadSpeed > 0 ? formatSpeed(uploadSpeed) : "0 B/s"} ·{" "}
+                                {seedRatio.toFixed(2)}x
+                              </span>
+                            )}
                             {conns > 0 && (
                               <span className="mono">
                                 {conns}{" "}
@@ -434,9 +457,9 @@ export function DownloadsTable() {
                     </span>
 
                     <span
-                      className={`row-rate mono col-r ${speed <= 0 ? "idle" : ""}`}
+                      className={`row-rate mono col-r ${!rateActive ? "idle" : ""}`}
                     >
-                      {speed > 0 ? formatSpeed(speed) : "—"}
+                      {rateDisplay}
                     </span>
 
                     <span
@@ -569,7 +592,8 @@ export function DownloadsTable() {
                   if (
                     t.status === "downloading" ||
                     t.status === "probing" ||
-                    t.status === "queued"
+                    t.status === "queued" ||
+                    t.status === "seeding"
                   ) {
                     await api.pauseDownload(t.id);
                   }
@@ -580,6 +604,23 @@ export function DownloadsTable() {
             <Pause size={13} aria-hidden="true" />
             Pause
           </button>
+
+          {contextMenu.record.status === "seeding" &&
+            typeof api.stopSeeding === "function" && (
+              <button
+                type="button"
+                role="menuitem"
+                className="context-menu-item"
+                onClick={() => {
+                  const id = contextMenu.record.id;
+                  setContextMenu(null);
+                  void runAction(() => api.stopSeeding(id));
+                }}
+              >
+                <Pause size={13} aria-hidden="true" />
+                Stop seeding
+              </button>
+            )}
 
           <button
             type="button"

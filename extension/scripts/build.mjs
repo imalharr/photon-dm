@@ -1,4 +1,4 @@
-import { cp, mkdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
@@ -12,54 +12,58 @@ const CHROME_PUBLIC_KEY =
 
 const FIREFOX_GECKO_ID = "photon@imalharr.github.io";
 
-const COMMON_MANIFEST = {
-  manifest_version: 3,
-  name: "Photon Download Manager",
-  short_name: "Photon",
-  version: "0.1.0",
-  description:
-    "Hand off browser downloads and links to the local Photon download manager.",
-  icons: {
-    16: "icons/icon-16.png",
-    32: "icons/icon-32.png",
-    48: "icons/icon-48.png",
-    128: "icons/icon-128.png",
-  },
-  permissions: [
-    "downloads",
-    "cookies",
-    "nativeMessaging",
-    "storage",
-    "contextMenus",
-    "scripting",
-    "activeTab",
-  ],
-  host_permissions: ["http://*/*", "https://*/*"],
-  action: {
-    default_title: "Photon",
-    default_popup: "popup.html",
-    default_icon: {
+function createCommonManifest(version) {
+  return {
+    manifest_version: 3,
+    name: "Photon Download Manager",
+    short_name: "Photon",
+    version,
+    description:
+      "Hand off browser downloads and links to the local Photon download manager.",
+    icons: {
       16: "icons/icon-16.png",
       32: "icons/icon-32.png",
+      48: "icons/icon-48.png",
+      128: "icons/icon-128.png",
     },
-  },
-  options_ui: {
-    page: "options.html",
-    open_in_tab: true,
-  },
-  content_scripts: [
-    {
-      matches: ["http://*/*", "https://*/*"],
-      js: ["altTracker.js"],
-      run_at: "document_start",
+    permissions: [
+      "downloads",
+      "cookies",
+      "nativeMessaging",
+      "storage",
+      "contextMenus",
+      "scripting",
+      "activeTab",
+      "alarms",
+    ],
+    host_permissions: ["http://*/*", "https://*/*"],
+    action: {
+      default_title: "Photon",
+      default_popup: "popup.html",
+      default_icon: {
+        16: "icons/icon-16.png",
+        32: "icons/icon-32.png",
+      },
     },
-  ],
-};
+    options_ui: {
+      page: "options.html",
+      open_in_tab: true,
+    },
+    content_scripts: [
+      {
+        matches: ["http://*/*", "https://*/*"],
+        js: ["altTracker.js"],
+        run_at: "document_start",
+      },
+    ],
+  };
+}
 
-function buildManifest(target) {
+function buildManifest(target, version) {
+  const commonManifest = createCommonManifest(version);
   if (target === "chrome") {
     return {
-      ...COMMON_MANIFEST,
+      ...commonManifest,
       key: CHROME_PUBLIC_KEY,
       background: {
         service_worker: "background.js",
@@ -69,7 +73,7 @@ function buildManifest(target) {
   }
 
   return {
-    ...COMMON_MANIFEST,
+    ...commonManifest,
     background: {
       scripts: ["background.js"],
     },
@@ -85,7 +89,7 @@ function buildManifest(target) {
   };
 }
 
-async function buildTarget(target) {
+async function buildTarget(target, version) {
   const outDir = path.join(distDir, target);
   await mkdir(outDir, { recursive: true });
 
@@ -141,7 +145,7 @@ async function buildTarget(target) {
     path.join(outDir, "options.css"),
   );
 
-  const manifest = buildManifest(target);
+  const manifest = buildManifest(target, version);
   await writeFile(
     path.join(outDir, "manifest.json"),
     `${JSON.stringify(manifest, null, 2)}\n`,
@@ -150,10 +154,16 @@ async function buildTarget(target) {
 }
 
 async function main() {
+  const pkg = JSON.parse(
+    await readFile(path.join(rootDir, "package.json"), "utf8"),
+  );
+  const version = typeof pkg.version === "string" ? pkg.version : "0.1.0";
   await rm(distDir, { recursive: true, force: true });
-  await buildTarget("chrome");
-  await buildTarget("firefox");
-  console.log("Built Chrome and Firefox MV3 bundles in dist/chrome and dist/firefox");
+  await buildTarget("chrome", version);
+  await buildTarget("firefox", version);
+  console.log(
+    `Built Chrome and Firefox MV3 bundles (v${version}) in dist/chrome and dist/firefox`,
+  );
 }
 
 main().catch((err) => {

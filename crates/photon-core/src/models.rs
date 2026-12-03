@@ -9,10 +9,16 @@ use serde::{Deserialize, Serialize};
 
 use crate::bandwidth_yield::{BandwidthYieldStatus, DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS};
 use crate::category::{Category, default_category_dirs};
+use crate::error::CoreError;
+use crate::rules::RoutingRule;
 use crate::schedule::QueueSchedule;
 
 const fn default_bandwidth_yield_limit_bps() -> u64 {
     DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS
+}
+
+const fn default_torrent_seed_ratio() -> Option<f64> {
+    Some(0.0)
 }
 
 /// Identifier of the built-in default queue.
@@ -28,6 +34,8 @@ pub enum DownloadState {
     Probing,
     /// Actively transferring bytes.
     Downloading,
+    /// Download finished and actively seeding BitTorrent pieces to peers.
+    Seeding,
     /// Paused by the user (or on startup when auto-resume is disabled).
     Paused,
     /// Transfer finished (no checksum verification requested).
@@ -52,6 +60,7 @@ impl DownloadState {
             Self::Queued => "queued",
             Self::Probing => "probing",
             Self::Downloading => "downloading",
+            Self::Seeding => "seeding",
             Self::Paused => "paused",
             Self::Completed => "completed",
             Self::Verified => "verified",
@@ -74,7 +83,7 @@ impl DownloadState {
     /// Returns `true` if the download is currently executing in the engine.
     #[must_use]
     pub const fn is_active(self) -> bool {
-        matches!(self, Self::Probing | Self::Downloading)
+        matches!(self, Self::Probing | Self::Downloading | Self::Seeding)
     }
 }
 
@@ -92,6 +101,7 @@ impl FromStr for DownloadState {
             "queued" => Ok(Self::Queued),
             "probing" => Ok(Self::Probing),
             "downloading" => Ok(Self::Downloading),
+            "seeding" => Ok(Self::Seeding),
             "paused" => Ok(Self::Paused),
             "completed" => Ok(Self::Completed),
             "verified" => Ok(Self::Verified),
@@ -104,8 +114,61 @@ impl FromStr for DownloadState {
     }
 }
 
+/// Per-torrent seeding ratio policy.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SeedRatioPolicy {
+    /// Follow `Settings::torrent_default_seed_ratio`.
+    #[default]
+    Default,
+    /// Stop seeding immediately upon download completion (ratio 0.0).
+    Disabled,
+    /// Seed indefinitely until manually paused or stopped.
+    Unlimited,
+    /// Seed until `uploaded_bytes / downloaded_basis >= value` (`value > 0.0`, finite).
+    Ratio {
+        /// Target upload-to-download ratio.
+        value: f64,
+    },
+}
+
+impl SeedRatioPolicy {
+    /// Validates and normalizes the seeding policy (`Ratio { value: 0.0 }` -> `Disabled`).
+    pub fn validate(self) -> Result<Self, CoreError> {
+        match self {
+            Self::Ratio { value } => {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(CoreError::InvalidArgument(
+                        "seed ratio must be a finite non-negative number".to_owned(),
+                    ));
+                }
+                if value == 0.0 {
+                    Ok(Self::Disabled)
+                } else {
+                    Ok(Self::Ratio { value })
+                }
+            }
+            other => Ok(other),
+        }
+    }
+}
+
+/// Resolves the effective target seeding ratio from a per-torrent policy and global default.
+#[must_use]
+pub fn resolve_effective_seed_ratio(
+    policy: SeedRatioPolicy,
+    global_default: Option<f64>,
+) -> Option<f64> {
+    match policy {
+        SeedRatioPolicy::Default => global_default,
+        SeedRatioPolicy::Disabled => Some(0.0),
+        SeedRatioPolicy::Unlimited => None,
+        SeedRatioPolicy::Ratio { value } => Some(value),
+    }
+}
+
 /// Persistent download row returned by `Manager` APIs.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadRecord {
     /// Unique download ID (UUID v4).
     pub id: String,
@@ -161,6 +224,21 @@ pub struct DownloadRecord {
     /// Optional `yt-dlp` format selector when downloading via external `yt-dlp`.
     #[serde(default)]
     pub ytdlp_format: Option<String>,
+    /// Optional selective file indices for multi-file torrents (`None` = all files).
+    #[serde(default)]
+    pub torrent_only_files: Option<Vec<usize>>,
+    /// Optional per-torrent upload speed cap (`None` = inherit global, `Some(0)` = unlimited).
+    #[serde(default)]
+    pub torrent_upload_limit: Option<u64>,
+    /// Per-torrent seeding ratio policy.
+    #[serde(default)]
+    pub torrent_seed_policy: SeedRatioPolicy,
+    /// Cumulative uploaded bytes persisted across ticks, pauses, and restarts.
+    #[serde(default)]
+    pub uploaded_bytes: u64,
+    /// Optional per-download download speed cap in bytes/sec.
+    #[serde(default)]
+    pub speed_limit: Option<u64>,
 }
 
 impl fmt::Debug for DownloadRecord {
@@ -194,6 +272,11 @@ impl fmt::Debug for DownloadRecord {
             .field("file_missing", &self.file_missing)
             .field("mirror_urls", &self.mirror_urls)
             .field("ytdlp_format", &self.ytdlp_format)
+            .field("torrent_only_files", &self.torrent_only_files)
+            .field("torrent_upload_limit", &self.torrent_upload_limit)
+            .field("torrent_seed_policy", &self.torrent_seed_policy)
+            .field("uploaded_bytes", &self.uploaded_bytes)
+            .field("speed_limit", &self.speed_limit)
             .finish()
     }
 }
@@ -235,6 +318,14 @@ pub struct AddDownloadRequest {
     pub mirror_urls: Vec<String>,
     /// Optional `yt-dlp` format selector to download this URL via external `yt-dlp`.
     pub ytdlp_format: Option<String>,
+    /// Optional selective file indices for multi-file torrents.
+    pub torrent_only_files: Option<Vec<usize>>,
+    /// Optional per-torrent upload speed cap (`None` = inherit global, `Some(0)` = unlimited).
+    pub torrent_upload_limit: Option<u64>,
+    /// Per-torrent seeding ratio policy.
+    pub torrent_seed_policy: SeedRatioPolicy,
+    /// Optional per-download download speed cap in bytes/sec.
+    pub speed_limit: Option<u64>,
 }
 
 impl fmt::Debug for AddDownloadRequest {
@@ -257,6 +348,10 @@ impl fmt::Debug for AddDownloadRequest {
             .field("max_connections", &self.max_connections)
             .field("mirror_urls", &self.mirror_urls)
             .field("ytdlp_format", &self.ytdlp_format)
+            .field("torrent_only_files", &self.torrent_only_files)
+            .field("torrent_upload_limit", &self.torrent_upload_limit)
+            .field("torrent_seed_policy", &self.torrent_seed_policy)
+            .field("speed_limit", &self.speed_limit)
             .finish()
     }
 }
@@ -372,7 +467,7 @@ pub enum SpeedLimitTarget {
 }
 
 /// Persistent application settings stored in SQLite.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     /// Global bandwidth cap in bytes per second (`0` = unlimited).
     pub global_speed_limit: u64,
@@ -407,6 +502,12 @@ pub struct Settings {
     /// Optional explicit path to an external `yt-dlp` binary (`None` = auto-detect on `PATH`).
     #[serde(default)]
     pub ytdlp_path: Option<String>,
+    /// Global BitTorrent upload speed limit in bytes/sec (`0` = unlimited).
+    #[serde(default)]
+    pub torrent_global_upload_limit: u64,
+    /// Default BitTorrent seeding ratio (`Some(0.0)` = stop on completion, `None` = unlimited).
+    #[serde(default = "default_torrent_seed_ratio")]
+    pub torrent_default_seed_ratio: Option<f64>,
     /// Configurable default output directory per file category.
     pub category_dirs: BTreeMap<Category, PathBuf>,
 }
@@ -427,9 +528,26 @@ impl Settings {
             bandwidth_yield_limit_bps: DEFAULT_BANDWIDTH_YIELD_LIMIT_BPS,
             bandwidth_yield_processes: Vec::new(),
             ytdlp_path: None,
+            torrent_global_upload_limit: 0,
+            torrent_default_seed_ratio: default_torrent_seed_ratio(),
             category_dirs: default_category_dirs(base_downloads_dir),
         }
     }
+}
+
+/// Summary of current active/queued downloads and external tool availability.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreStatusSummary {
+    /// Number of active downloads (Probing or Downloading).
+    pub active_count: usize,
+    /// Number of queued downloads waiting to start.
+    pub queued_count: usize,
+    /// Number of currently seeding torrents.
+    pub seeding_count: usize,
+    /// Aggregate current download speed across active tasks in bytes/sec.
+    pub total_speed_bps: u64,
+    /// Whether an external `yt-dlp` binary is currently available.
+    pub ytdlp_available: bool,
 }
 
 /// Live events broadcast by [`crate::Manager::subscribe`].
@@ -463,6 +581,12 @@ pub enum CoreEvent {
         /// Per-segment progress snapshots for UI visualization.
         #[serde(default)]
         segments: Vec<SegmentSnapshot>,
+        /// Smoothed upload speed in bytes/sec (populated for BitTorrent).
+        #[serde(default)]
+        upload_speed_bps: f64,
+        /// Cumulative uploaded bytes (populated for BitTorrent).
+        #[serde(default)]
+        uploaded_bytes: u64,
     },
     /// A download was removed from the database.
     DownloadRemoved {
@@ -495,6 +619,16 @@ pub enum CoreEvent {
     BandwidthYieldChanged {
         /// Current bandwidth yield status snapshot.
         status: BandwidthYieldStatus,
+    },
+    /// A smart routing rule was created or updated.
+    RoutingRuleUpdated {
+        /// Updated routing rule record.
+        rule: RoutingRule,
+    },
+    /// A smart routing rule was deleted.
+    RoutingRuleRemoved {
+        /// Deleted rule ID.
+        id: String,
     },
     /// Another instance requested the UI window to focus.
     FocusRequested,

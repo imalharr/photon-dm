@@ -13,7 +13,7 @@ env:
 
 jobs:
   build-linux:
-    name: Build Linux Release Artifacts
+    name: Build Linux x86_64 Packages
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -31,7 +31,10 @@ jobs:
             pkg-config \
             build-essential \
             libfuse2 \
-            zip
+            rpm \
+            zip \
+            appstream \
+            desktop-file-utils
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -44,19 +47,19 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Build desktop frontend and Tauri bundles (AppImage + deb)
+      - name: Build desktop frontend and Tauri bundles (AppImage + deb + rpm)
         working-directory: photon-app
         env:
           NO_STRIP: "true"
         run: |
           npm ci
           npm run build
-          npx tauri build --bundles appimage,deb
+          npx tauri build --bundles appimage,deb,rpm
 
       - name: Build CLI and native messaging host
         run: cargo build --release --locked -p photon-cli -p photon-host
 
-      - name: Build browser extensions
+      - name: Build and validate browser extensions
         working-directory: extension
         run: |
           npm ci
@@ -68,9 +71,10 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           mkdir -p release-artifacts
 
-          # Copy Tauri AppImage and .deb bundles
+          # Copy Tauri AppImage, .deb, and .rpm bundles
           cp target/release/bundle/appimage/*.AppImage release-artifacts/
           cp target/release/bundle/deb/*.deb release-artifacts/
+          cp target/release/bundle/rpm/*.rpm release-artifacts/
 
           # Package CLI + native host + install scripts
           STAGE_DIR="release-stage/photon-${TAG}-linux-x86_64"
@@ -84,14 +88,88 @@ jobs:
           (cd extension/dist/chrome && zip -r "../../../release-artifacts/photon-extension-chrome-${TAG}.zip" .)
           (cd extension/dist/firefox && zip -r "../../../release-artifacts/photon-extension-firefox-${TAG}.zip" .)
 
-          # Generate checksums
-          (cd release-artifacts && sha256sum * > SHA256SUMS.txt)
           ls -lh release-artifacts
+
+      - name: Upload Linux packages artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: release-artifacts/*
+          if-no-files-found: error
+
+  validate-arch-pkgbuild:
+    name: Validate and Pin Arch PKGBUILD
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install Arch packaging tools
+        run: pacman -Syu --noconfirm namcap curl git python
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download tag tarball and update PKGBUILD checksum
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          TARBALL="/tmp/photon-dm-${TAG}.tar.gz"
+          TARBALL_URL="https://github.com/imalharr/photon-dm/archive/refs/tags/${TAG}.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 5 -o "${TARBALL}" "${TARBALL_URL}"
+          ./scripts/update-pkgbuild.sh "${TAG}" "${TARBALL}"
+          rm -f "${TARBALL}"
+          bash -n packaging/arch/PKGBUILD
+
+      - name: Generate .SRCINFO via non-root builder user
+        run: |
+          id -u builder >/dev/null 2>&1 || useradd -m -s /bin/bash builder
+          WORKDIR="$(mktemp -d)"
+          cp packaging/arch/PKGBUILD "${WORKDIR}/PKGBUILD"
+          chown -R builder:builder "${WORKDIR}"
+          su -s /bin/bash builder -c "cd '${WORKDIR}' && makepkg --printsrcinfo > .SRCINFO"
+          cp "${WORKDIR}/.SRCINFO" packaging/arch/.SRCINFO
+          rm -rf "${WORKDIR}"
+
+      - name: Run namcap on PKGBUILD
+        run: namcap packaging/arch/PKGBUILD
+
+      - name: Upload PKGBUILD and .SRCINFO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arch-pkgbuild
+          path: |
+            packaging/arch/PKGBUILD
+            packaging/arch/.SRCINFO
+          include-hidden-files: true
+          if-no-files-found: error
+
+  release:
+    name: Create Draft GitHub Release
+    needs:
+      - build-linux
+      - validate-arch-pkgbuild
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build and Arch packaging artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-artifacts
+          shopt -s dotglob nullglob
+          files=()
+          for f in *; do
+            [[ -f "$f" && "$f" != "SHA256SUMS.txt" ]] && files+=("$f")
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          ls -la
 
       - name: Create draft GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          shopt -s dotglob nullglob
           gh release create "${GITHUB_REF_NAME}" \
             --draft \
             --title "Photon ${GITHUB_REF_NAME}" \

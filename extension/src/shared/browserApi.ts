@@ -1,4 +1,10 @@
-import type { CookieEntry, HostMessage, HostResponse } from "./types.js";
+import type {
+  CookieEntry,
+  HostMessage,
+  HostResponse,
+  PageInspectionResult,
+  PageLinkItem,
+} from "./types.js";
 
 export interface BrowserDownloadItem {
   id: number;
@@ -15,12 +21,15 @@ export interface ContextMenuClickInfo {
   menuItemId: string | number;
   linkUrl?: string;
   pageUrl?: string;
+  srcUrl?: string;
+  mediaType?: string;
   selectionText?: string;
 }
 
 export interface BrowserTab {
   id?: number;
   url?: string;
+  title?: string;
 }
 
 interface EventSource<T extends (...args: never[]) => unknown> {
@@ -111,6 +120,29 @@ interface RawBrowserNamespace {
       target: { tabId: number };
       func: () => T;
     }): Promise<Array<{ result?: T }>>;
+  };
+  action?: {
+    setBadgeText(
+      details: { text: string; tabId?: number },
+      callback?: () => void,
+    ): Promise<void> | void;
+    setBadgeBackgroundColor(
+      details: { color: string; tabId?: number },
+      callback?: () => void,
+    ): Promise<void> | void;
+  };
+  alarms?: {
+    create(
+      name: string,
+      alarmInfo: { delayInMinutes?: number; periodInMinutes?: number },
+    ): void;
+    onAlarm: EventSource<(alarm: { name: string }) => void>;
+  };
+  tabs?: {
+    query(
+      queryInfo: { active?: boolean; currentWindow?: boolean },
+      callback?: (tabs: BrowserTab[]) => void,
+    ): Promise<BrowserTab[]> | void;
   };
 }
 
@@ -287,6 +319,165 @@ export function getBrowserApi() {
       } catch {
         // Restricted pages (browser internal pages, extension stores, PDF viewers) block scripting.
         return [];
+      }
+    },
+
+    async inspectActivePage(tabId: number): Promise<PageInspectionResult> {
+      if (!api.scripting) {
+        return { hasVideoElement: false, links: [] };
+      }
+      try {
+        const results = await api.scripting.executeScript({
+          target: { tabId },
+          func: (): PageInspectionResult => {
+            const mediaEls = document.querySelectorAll("video, audio");
+            let hasVideoElement = false;
+            for (const el of mediaEls) {
+              const media = el as HTMLMediaElement;
+              if (
+                media.currentSrc ||
+                media.getAttribute("src") ||
+                media.querySelector("source[src]") ||
+                media.readyState > 0 ||
+                (media.tagName.toLowerCase() === "video" &&
+                  (media.clientWidth > 0 || media.clientHeight > 0))
+              ) {
+                hasVideoElement = true;
+                break;
+              }
+            }
+
+            const links: PageLinkItem[] = [];
+            const MAX_ITEMS = 1000;
+
+            const anchors = document.querySelectorAll<HTMLAnchorElement>("a[href]");
+            for (const anchor of anchors) {
+              if (links.length >= MAX_ITEMS) {
+                break;
+              }
+              if (!anchor.href) {
+                continue;
+              }
+              const text = (
+                anchor.textContent ||
+                anchor.title ||
+                anchor.getAttribute("aria-label") ||
+                ""
+              )
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 140);
+              const downloadAttr = anchor.getAttribute("download")?.trim();
+              links.push({
+                url: anchor.href,
+                text,
+                tag: "a",
+                ...(downloadAttr ? { filenameHint: downloadAttr } : {}),
+              });
+            }
+
+            const mediaWithSrc = document.querySelectorAll<HTMLMediaElement>(
+              "video[src], audio[src]",
+            );
+            for (const media of mediaWithSrc) {
+              if (links.length >= MAX_ITEMS) {
+                break;
+              }
+              if (!media.src) {
+                continue;
+              }
+              const tag =
+                media.tagName.toLowerCase() === "audio" ? "audio" : "video";
+              links.push({
+                url: media.src,
+                text: (media.getAttribute("title") || tag).trim(),
+                tag,
+              });
+            }
+
+            const sources = document.querySelectorAll<HTMLSourceElement>(
+              "video source[src], audio source[src]",
+            );
+            for (const source of sources) {
+              if (links.length >= MAX_ITEMS) {
+                break;
+              }
+              if (!source.src) {
+                continue;
+              }
+              links.push({
+                url: source.src,
+                text: (source.getAttribute("type") || "media source").trim(),
+                tag: "source",
+              });
+            }
+
+            return { hasVideoElement, links };
+          },
+        });
+        const first = results[0]?.result;
+        if (
+          first &&
+          typeof first === "object" &&
+          typeof first.hasVideoElement === "boolean" &&
+          Array.isArray(first.links)
+        ) {
+          return first;
+        }
+        return { hasVideoElement: false, links: [] };
+      } catch {
+        return { hasVideoElement: false, links: [] };
+      }
+    },
+
+    async getActiveTab(): Promise<BrowserTab | null> {
+      if (!api.tabs?.query) {
+        return null;
+      }
+      try {
+        const tabs = await wrapAsync<BrowserTab[]>(isPromiseBased, api, (cb) =>
+          api.tabs!.query({ active: true, currentWindow: true }, cb),
+        );
+        return Array.isArray(tabs) && tabs.length > 0 ? tabs[0] : null;
+      } catch {
+        return null;
+      }
+    },
+
+    async setBadgeText(text: string): Promise<void> {
+      if (!api.action?.setBadgeText) {
+        return;
+      }
+      try {
+        await wrapAsync<void>(isPromiseBased, api, (cb) =>
+          api.action!.setBadgeText({ text }, cb),
+        );
+      } catch {
+        // Ignore badge failures in restricted environments.
+      }
+    },
+
+    async setBadgeBackgroundColor(color: string): Promise<void> {
+      if (!api.action?.setBadgeBackgroundColor) {
+        return;
+      }
+      try {
+        await wrapAsync<void>(isPromiseBased, api, (cb) =>
+          api.action!.setBadgeBackgroundColor({ color }, cb),
+        );
+      } catch {
+        // Ignore badge failures in restricted environments.
+      }
+    },
+
+    createAlarm(name: string, periodInMinutes: number): void {
+      if (!api.alarms?.create) {
+        return;
+      }
+      try {
+        api.alarms.create(name, { periodInMinutes });
+      } catch {
+        // Ignore alarm registration failures in test/restricted environments.
       }
     },
   };

@@ -711,6 +711,7 @@ async fn ipc_roundtrip_socket_permissions_stale_cleanup_and_single_instance() {
             queue_id: None,
             checksum: None,
             mime_type: None,
+            ytdlp_format: None,
         }],
     )
     .await

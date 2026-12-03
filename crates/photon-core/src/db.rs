@@ -12,12 +12,13 @@ use crate::category::Category;
 use crate::error::CoreError;
 use crate::models::{
     DEFAULT_QUEUE_ID, DownloadFilter, DownloadRecord, DownloadState, PostAction, QueueRecord,
-    QueueUpdate, Settings,
+    QueueUpdate, SeedRatioPolicy, Settings,
 };
+use crate::rules::RoutingRule;
 use crate::schedule::QueueSchedule;
 
 /// Current SQLite schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
 struct Migration {
     version: u32,
@@ -95,6 +96,33 @@ ALTER TABLE downloads ADD COLUMN mirror_urls_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE downloads ADD COLUMN ytdlp_format TEXT;
 "#,
     },
+    Migration {
+        version: 3,
+        name: "torrent_power_and_routing_rules",
+        sql: r#"
+ALTER TABLE downloads ADD COLUMN torrent_only_files_json TEXT;
+ALTER TABLE downloads ADD COLUMN torrent_upload_limit INTEGER;
+ALTER TABLE downloads ADD COLUMN torrent_seed_policy_json TEXT;
+ALTER TABLE downloads ADD COLUMN uploaded_bytes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE downloads ADD COLUMN speed_limit INTEGER;
+
+CREATE TABLE IF NOT EXISTS routing_rules (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 0,
+    domain_pattern TEXT,
+    filename_pattern TEXT,
+    target_dir TEXT,
+    target_queue_id TEXT REFERENCES queues(id) ON DELETE SET NULL,
+    speed_limit_bps INTEGER,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_routing_rules_order
+    ON routing_rules(enabled, priority DESC, created_at ASC);
+"#,
+    },
 ];
 
 /// Thread-safe handle to the Photon SQLite database.
@@ -159,18 +187,30 @@ impl Database {
         let conn = self.lock();
         let headers_json = serde_json::to_string(&record.headers)?;
         let mirror_urls_json = serde_json::to_string(&record.mirror_urls)?;
+        let torrent_only_files_json = record
+            .torrent_only_files
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let torrent_seed_policy_json = match record.torrent_seed_policy {
+            SeedRatioPolicy::Default => None,
+            policy => Some(serde_json::to_string(&policy)?),
+        };
         conn.execute(
             r#"
 INSERT INTO downloads (
     id, url, final_url, filename, dir, size, bytes_done, status, error,
     created_at, finished_at, queue_id, category, referrer, cookies_ref,
     had_cookies, headers_json, user_agent, checksum_expected, checksum_actual,
-    priority, position, file_missing, mirror_urls_json, ytdlp_format
+    priority, position, file_missing, mirror_urls_json, ytdlp_format,
+    torrent_only_files_json, torrent_upload_limit, torrent_seed_policy_json,
+    uploaded_bytes, speed_limit
 ) VALUES (
     ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9,
     ?10, ?11, ?12, ?13, ?14, ?15,
     ?16, ?17, ?18, ?19, ?20,
-    ?21, ?22, ?23, ?24, ?25
+    ?21, ?22, ?23, ?24, ?25,
+    ?26, ?27, ?28, ?29, ?30
 )
 "#,
             params![
@@ -199,6 +239,11 @@ INSERT INTO downloads (
                 i64::from(record.file_missing),
                 mirror_urls_json,
                 record.ytdlp_format,
+                torrent_only_files_json,
+                record.torrent_upload_limit.map(|v| v as i64),
+                torrent_seed_policy_json,
+                record.uploaded_bytes as i64,
+                record.speed_limit.map(|v| v as i64),
             ],
         )?;
         Ok(())
@@ -541,6 +586,86 @@ WHERE id = ?1
         Ok(())
     }
 
+    /// Updates selective file IDs (`torrent_only_files_json`) for a torrent download.
+    pub fn update_download_torrent_only_files(
+        &self,
+        id: &str,
+        only_files: Option<&[usize]>,
+    ) -> Result<(), CoreError> {
+        let json = only_files.map(serde_json::to_string).transpose()?;
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE downloads SET torrent_only_files_json = ?2 WHERE id = ?1",
+            params![id, json],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Updates per-torrent upload limit and seeding policy.
+    pub fn update_download_torrent_options(
+        &self,
+        id: &str,
+        upload_limit: Option<u64>,
+        seed_policy: SeedRatioPolicy,
+    ) -> Result<(), CoreError> {
+        let policy_json = match seed_policy {
+            SeedRatioPolicy::Default => None,
+            other => Some(serde_json::to_string(&other)?),
+        };
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE downloads SET torrent_upload_limit = ?2, torrent_seed_policy_json = ?3 WHERE id = ?1",
+            params![id, upload_limit.map(|v| v as i64), policy_json],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Persists cumulative uploaded bytes for a torrent download.
+    pub fn update_download_uploaded_bytes(
+        &self,
+        id: &str,
+        uploaded_bytes: u64,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE downloads SET uploaded_bytes = ?2 WHERE id = ?1",
+            params![id, uploaded_bytes as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Persists per-download download speed cap in bytes/sec (`None` = unlimited).
+    pub fn update_download_speed_limit(
+        &self,
+        id: &str,
+        speed_limit: Option<u64>,
+    ) -> Result<(), CoreError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "UPDATE downloads SET speed_limit = ?2 WHERE id = ?1",
+            params![id, speed_limit.map(|v| v as i64)],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     // ---- Queues & Schedules ----
 
     /// Creates a new queue.
@@ -752,6 +877,109 @@ ON CONFLICT(key) DO UPDATE SET value = excluded.value
         Ok(())
     }
 
+    // ---- Routing Rules ----
+
+    /// Lists all routing rules ordered by priority descending, creation time ascending.
+    pub fn list_routing_rules(&self) -> Result<Vec<RoutingRule>, CoreError> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT * FROM routing_rules ORDER BY priority DESC, created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_routing_rule)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Fetches a routing rule by ID.
+    pub fn get_routing_rule(&self, id: &str) -> Result<Option<RoutingRule>, CoreError> {
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                "SELECT * FROM routing_rules WHERE id = ?1",
+                params![id],
+                row_to_routing_rule,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    /// Inserts a new routing rule row.
+    pub fn insert_routing_rule(&self, rule: &RoutingRule) -> Result<(), CoreError> {
+        let conn = self.lock();
+        conn.execute(
+            r#"
+INSERT INTO routing_rules (
+    id, name, enabled, priority, domain_pattern, filename_pattern,
+    target_dir, target_queue_id, speed_limit_bps, created_at
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+"#,
+            params![
+                rule.id,
+                rule.name,
+                i64::from(rule.enabled),
+                rule.priority,
+                rule.domain_pattern,
+                rule.filename_pattern,
+                rule.target_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                rule.target_queue_id,
+                rule.speed_limit_bps.map(|v| v as i64),
+                rule.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Updates an existing routing rule row.
+    pub fn update_routing_rule(&self, rule: &RoutingRule) -> Result<(), CoreError> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            r#"
+UPDATE routing_rules
+SET name = ?2,
+    enabled = ?3,
+    priority = ?4,
+    domain_pattern = ?5,
+    filename_pattern = ?6,
+    target_dir = ?7,
+    target_queue_id = ?8,
+    speed_limit_bps = ?9
+WHERE id = ?1
+"#,
+            params![
+                rule.id,
+                rule.name,
+                i64::from(rule.enabled),
+                rule.priority,
+                rule.domain_pattern,
+                rule.filename_pattern,
+                rule.target_dir
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                rule.target_queue_id,
+                rule.speed_limit_bps.map(|v| v as i64),
+            ],
+        )?;
+        if changed == 0 {
+            return Err(CoreError::NotFound {
+                kind: "routing_rule",
+                id: rule.id.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Deletes a routing rule by ID.
+    pub fn delete_routing_rule(&self, id: &str) -> Result<bool, CoreError> {
+        let conn = self.lock();
+        let changed = conn.execute("DELETE FROM routing_rules WHERE id = ?1", params![id])?;
+        Ok(changed > 0)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.conn.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -866,6 +1094,23 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> 
         .unwrap_or_else(|| "[]".to_owned());
     let mirror_urls: Vec<String> = serde_json::from_str(&mirror_urls_json).unwrap_or_default();
     let ytdlp_format: Option<String> = row.get("ytdlp_format")?;
+    let torrent_only_files: Option<Vec<usize>> = row
+        .get::<_, Option<String>>("torrent_only_files_json")?
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let torrent_upload_limit: Option<u64> = row
+        .get::<_, Option<i64>>("torrent_upload_limit")?
+        .map(|v| v.max(0) as u64);
+    let torrent_seed_policy: SeedRatioPolicy = row
+        .get::<_, Option<String>>("torrent_seed_policy_json")?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let uploaded_bytes: u64 = row
+        .get::<_, Option<i64>>("uploaded_bytes")?
+        .unwrap_or(0)
+        .max(0) as u64;
+    let speed_limit: Option<u64> = row
+        .get::<_, Option<i64>>("speed_limit")?
+        .map(|v| v.max(0) as u64);
     let dir_str: String = row.get("dir")?;
     let size_opt: Option<i64> = row.get("size")?;
 
@@ -895,6 +1140,34 @@ fn row_to_download(row: &rusqlite::Row<'_>) -> rusqlite::Result<DownloadRecord> 
         file_missing: row.get::<_, i64>("file_missing")? != 0,
         mirror_urls,
         ytdlp_format,
+        torrent_only_files,
+        torrent_upload_limit,
+        torrent_seed_policy,
+        uploaded_bytes,
+        speed_limit,
+    })
+}
+
+fn row_to_routing_rule(row: &rusqlite::Row<'_>) -> rusqlite::Result<RoutingRule> {
+    let target_dir = row
+        .get::<_, Option<String>>("target_dir")?
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let speed_limit_bps = row
+        .get::<_, Option<i64>>("speed_limit_bps")?
+        .and_then(|v| (v > 0).then_some(v as u64));
+
+    Ok(RoutingRule {
+        id: row.get("id")?,
+        name: row.get("name")?,
+        enabled: row.get::<_, i64>("enabled")? != 0,
+        priority: row.get("priority")?,
+        domain_pattern: row.get("domain_pattern")?,
+        filename_pattern: row.get("filename_pattern")?,
+        target_dir,
+        target_queue_id: row.get("target_queue_id")?,
+        speed_limit_bps,
+        created_at: row.get("created_at")?,
     })
 }
 

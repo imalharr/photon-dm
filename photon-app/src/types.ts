@@ -2,6 +2,7 @@ export type DownloadState =
   | "queued"
   | "probing"
   | "downloading"
+  | "seeding"
   | "paused"
   | "completed"
   | "verified"
@@ -9,6 +10,12 @@ export type DownloadState =
   | "cancelled"
   | "failed"
   | "auth_required";
+
+export type SeedRatioPolicy =
+  | { mode: "default" }
+  | { mode: "disabled" }
+  | { mode: "unlimited" }
+  | { mode: "ratio"; value: number };
 
 export type Category =
   | "video"
@@ -64,6 +71,11 @@ export interface DownloadRecord {
   file_missing: boolean;
   mirror_urls?: string[];
   ytdlp_format?: string | null;
+  torrent_only_files?: number[] | null;
+  torrent_upload_limit?: number | null;
+  torrent_seed_policy?: SeedRatioPolicy;
+  uploaded_bytes?: number;
+  speed_limit?: number | null;
 }
 
 export interface SegmentSnapshot {
@@ -82,6 +94,8 @@ export interface ProgressSnapshot {
   active_connections: number;
   status: DownloadState;
   segments: SegmentSnapshot[];
+  upload_speed_bps?: number;
+  uploaded_bytes?: number;
 }
 
 export type PostAction =
@@ -126,6 +140,8 @@ export interface AppSettings {
   bandwidth_yield_limit_bps?: number;
   bandwidth_yield_processes?: string[];
   ytdlp_path?: string | null;
+  torrent_global_upload_limit?: number;
+  torrent_default_seed_ratio?: number | null;
   category_dirs: Record<Category, string>;
   start_minimized_to_tray: boolean;
   close_to_tray: boolean;
@@ -164,6 +180,75 @@ export interface AddDownloadInput {
   start_paused?: boolean;
   mirror_urls?: string[];
   ytdlp_format?: string | null;
+  torrent_only_files?: number[] | null;
+  torrent_upload_limit?: number | null;
+  torrent_seed_policy?: SeedRatioPolicy | null;
+  speed_limit?: number | null;
+}
+
+export interface TorrentFileEntry {
+  file_id: number;
+  path: string;
+  size: number;
+}
+
+export interface TorrentMetadataPreview {
+  source: string;
+  info_hash: string;
+  name: string;
+  total_size: number;
+  files: TorrentFileEntry[];
+}
+
+export interface TorrentFileProgress {
+  file_id: number;
+  path: string;
+  size: number;
+  bytes_done: number;
+  selected: boolean;
+}
+
+export interface TorrentDetails {
+  id: string;
+  info_hash: string | null;
+  files: TorrentFileProgress[];
+  uploaded_bytes: number;
+  upload_speed_bps: number;
+  seed_ratio: number;
+  upload_limit_bps: number | null;
+  seed_policy: SeedRatioPolicy;
+  effective_seed_ratio: number | null;
+  seeding: boolean;
+}
+
+export interface TorrentOptionsInput {
+  id: string;
+  upload_limit: number | null;
+  seed_policy: SeedRatioPolicy;
+}
+
+export interface RoutingRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  domain_pattern: string | null;
+  filename_pattern: string | null;
+  target_dir: string | null;
+  target_queue_id: string | null;
+  speed_limit_bps: number | null;
+  created_at: number;
+}
+
+export interface RoutingRuleInput {
+  name: string;
+  enabled: boolean;
+  priority: number;
+  domain_pattern: string | null;
+  filename_pattern: string | null;
+  target_dir: string | null;
+  target_queue_id: string | null;
+  speed_limit_bps: number | null;
 }
 
 export type YieldTriggerKind = "game" | "voice_call" | "custom";
@@ -230,6 +315,8 @@ export type CoreEvent =
   | { event: "queue_completed"; queue_id: string; action: PostAction }
   | { event: "settings_updated"; settings: Record<string, unknown> }
   | { event: "bandwidth_yield_changed"; status: BandwidthYieldStatus }
+  | { event: "routing_rule_updated"; rule: RoutingRule }
+  | { event: "routing_rule_removed"; id: string }
   | { event: "focus_requested" };
 
 export interface CoreEventBatch {
@@ -259,6 +346,8 @@ export interface LiveTransferMetrics {
   active_connections: number;
   segments: SegmentSnapshot[];
   speed_history: number[];
+  upload_speed_bps?: number;
+  uploaded_bytes?: number;
 }
 
 export type ToastKind = "error" | "success" | "info";

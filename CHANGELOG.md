@@ -2,6 +2,14 @@
 
 All notable changes to Photon are documented in this file.
 
+## [0.4.0] - 2026-12-03
+
+### Added
+- **Torrent Power Features**: selective multi-file picker (`only_files` / `update_only_files`), magnet and `.torrent` metadata preview before starting, global and per-torrent upload speed caps, and seeding ratio policies with `DownloadState::Seeding` and `Stop seeding` controls.
+- **Browser Extension v2**: one-click `yt-dlp` media grabber on video pages (popup + context menu with format presets), whole-page batch link grabber with category/text filters, and a live active-downloads icon badge (`99+` cap) backed by non-launching `photon-host` status queries.
+- **CI Packaging & Releases**: tag-triggered `.github/workflows/release.yml` building and attaching `x86_64` `.AppImage`, `.deb`, and `.rpm` bundles plus validated Arch `PKGBUILD` and `.SRCINFO` release artifacts.
+- **Smart Routing Rules**: priority-ordered per-domain and filename-pattern rules persisted in SQLite (`routing_rules`) and editable in Settings (`RoutingRulesSection`), automatically routing matching downloads to target folders, queues, or speed caps across HTTP, `yt-dlp`, and BitTorrent.
+
 ## [0.3.0] - 2026-12-03
 
 ### Added

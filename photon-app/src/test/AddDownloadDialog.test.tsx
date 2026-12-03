@@ -5,23 +5,26 @@ import { AddDownloadDialog } from "../components/AddDownloadDialog";
 import { useAppStore } from "../store/useAppStore";
 
 const mockProbeUrls = vi.fn();
+const mockProbeTorrent = vi.fn();
 const mockAddDownloads = vi.fn();
 const mockListDownloads = vi.fn().mockResolvedValue([]);
 const mockListQueues = vi.fn().mockResolvedValue([]);
 const mockGetSettings = vi.fn().mockResolvedValue(null);
 const mockListHostLimits = vi.fn().mockResolvedValue([]);
+const mockPickTorrentFiles = vi.fn().mockResolvedValue([]);
 
 vi.mock("../api/tauri", () => ({
   isTauriRuntime: () => false,
   api: {
     probeUrls: (...args: unknown[]) => mockProbeUrls(...args),
+    probeTorrent: (...args: unknown[]) => mockProbeTorrent(...args),
     addDownloads: (...args: unknown[]) => mockAddDownloads(...args),
     listDownloads: () => mockListDownloads(),
     listQueues: () => mockListQueues(),
     getSettings: () => mockGetSettings(),
     listHostLimits: () => mockListHostLimits(),
     pickDirectory: vi.fn().mockResolvedValue(null),
-    pickTorrentFiles: vi.fn().mockResolvedValue([]),
+    pickTorrentFiles: (...args: unknown[]) => mockPickTorrentFiles(...args),
     checkDiskSpace: vi.fn().mockResolvedValue(null),
   },
 }));
@@ -29,6 +32,9 @@ vi.mock("../api/tauri", () => ({
 describe("AddDownloadDialog", () => {
   beforeEach(() => {
     mockProbeUrls.mockReset();
+    mockProbeTorrent.mockReset();
+    mockPickTorrentFiles.mockReset();
+    mockPickTorrentFiles.mockResolvedValue([]);
     mockAddDownloads.mockReset();
     mockAddDownloads.mockResolvedValue([]);
     useAppStore.setState({
@@ -169,5 +175,75 @@ describe("AddDownloadDialog", () => {
     });
 
     expect(textarea).toHaveValue("https://example.com/keep-me.bin");
+  });
+
+  it("previews torrent metadata, enforces non-empty file selection, and submits selective files and torrent options", async () => {
+    const user = userEvent.setup();
+    const magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Multi";
+    mockProbeTorrent.mockResolvedValue({
+      source: magnet,
+      info_hash: "0123456789abcdef0123456789abcdef01234567",
+      name: "Linux Bundle",
+      total_size: 3072,
+      files: [
+        { file_id: 0, path: "iso/ubuntu.iso", size: 2048 },
+        { file_id: 1, path: "README.txt", size: 1024 },
+      ],
+    });
+
+    render(<AddDownloadDialog />);
+    const textarea = screen.getByLabelText(/URLs \(one per line\)/i);
+    await user.type(textarea, magnet);
+
+    await user.click(screen.getByRole("button", { name: /Preview torrent/i }));
+    expect(await screen.findByText("Linux Bundle")).toBeInTheDocument();
+    expect(screen.getByText(/2 of 2 files selected/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /Deselect all/i }));
+    expect(
+      screen.getByText("Select at least one file to download"),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Start download/i })).toBeDisabled();
+
+    await user.click(screen.getByLabelText(/iso\/ubuntu\.iso/i));
+    expect(screen.getByText(/1 of 2 files selected/i)).toBeInTheDocument();
+
+    await user.selectOptions(
+      screen.getByLabelText(/Torrent upload cap/i),
+      String(512 * 1024),
+    );
+    await user.selectOptions(screen.getByLabelText(/Seeding ratio/i), "1.5");
+    await user.click(screen.getByRole("button", { name: /Start download/i }));
+
+    await waitFor(() => expect(mockAddDownloads).toHaveBeenCalledTimes(1));
+    const submitted = mockAddDownloads.mock.calls[0]?.[0];
+    expect(submitted[0]).toMatchObject({
+      url: magnet,
+      queue_id: null,
+      torrent_only_files: [0],
+      torrent_upload_limit: 512 * 1024,
+      torrent_seed_policy: { mode: "ratio", value: 1.5 },
+    });
+  });
+
+  it("auto-previews a single imported local .torrent file", async () => {
+    const user = userEvent.setup();
+    const torrentPath = "/tmp/ubuntu.torrent";
+    mockPickTorrentFiles.mockResolvedValue([torrentPath]);
+    mockProbeTorrent.mockResolvedValue({
+      source: torrentPath,
+      info_hash: "abcdef0123456789abcdef0123456789abcdef01",
+      name: "Ubuntu Torrent",
+      total_size: 4096,
+      files: [{ file_id: 0, path: "ubuntu.iso", size: 4096 }],
+    });
+
+    render(<AddDownloadDialog />);
+    await user.click(screen.getByRole("button", { name: /Import file/i }));
+
+    await waitFor(() => {
+      expect(mockProbeTorrent).toHaveBeenCalledWith(torrentPath);
+    });
+    expect(await screen.findByText("Ubuntu Torrent")).toBeInTheDocument();
   });
 });

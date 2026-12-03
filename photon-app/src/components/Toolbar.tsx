@@ -31,7 +31,11 @@ export function Toolbar() {
   const hasSelection = selectedRecords.length > 0;
 
   const canPause = selectedRecords.some(
-    (d) => d.status === "downloading" || d.status === "probing" || d.status === "queued",
+    (d) =>
+      d.status === "downloading" ||
+      d.status === "probing" ||
+      d.status === "queued" ||
+      d.status === "seeding",
   );
   const canResume = selectedRecords.some(
     (d) =>
@@ -180,7 +184,11 @@ export function Toolbar() {
                 onClick={() =>
                   void runOnSelected(
                     (id) => api.pauseDownload(id),
-                    (s) => s === "downloading" || s === "probing" || s === "queued",
+                    (s) =>
+                      s === "downloading" ||
+                      s === "probing" ||
+                      s === "queued" ||
+                      s === "seeding",
                   )
                 }
               >

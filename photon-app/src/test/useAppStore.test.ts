@@ -331,4 +331,92 @@ describe("useAppStore toasts, errors, and queue mutations", () => {
       category: "video",
     });
   });
+
+  it("handles seeding metrics, torrent settings_updated fields, and routing rule events", () => {
+    const seedingDl = sampleDownload({
+      id: "dl-seed",
+      status: "seeding",
+      size: 2000,
+      bytes_done: 2000,
+    });
+    useAppStore.setState({
+      downloads: [seedingDl],
+      routingRules: [],
+      settings: SAMPLE_SETTINGS,
+    });
+
+    useAppStore.getState().applyEventBatch({
+      progress: [
+        {
+          id: "dl-seed",
+          bytes_done: 2000,
+          total: 2000,
+          speed_bps: 0,
+          active_connections: 3,
+          status: "seeding",
+          segments: [],
+          upload_speed_bps: 256 * 1024,
+          uploaded_bytes: 1024,
+        },
+      ],
+      events: [
+        {
+          event: "download_updated",
+          download: { ...seedingDl, uploaded_bytes: 1024 },
+        },
+        {
+          event: "settings_updated",
+          settings: {
+            torrent_global_upload_limit: 512 * 1024,
+            torrent_default_seed_ratio: null,
+          },
+        },
+        {
+          event: "routing_rule_updated",
+          rule: {
+            id: "r1",
+            name: "Low",
+            enabled: true,
+            priority: 1,
+            domain_pattern: "example.com",
+            filename_pattern: null,
+            target_dir: "/tmp/a",
+            target_queue_id: null,
+            speed_limit_bps: null,
+            created_at: 10,
+          },
+        },
+        {
+          event: "routing_rule_updated",
+          rule: {
+            id: "r2",
+            name: "High",
+            enabled: true,
+            priority: 10,
+            domain_pattern: null,
+            filename_pattern: "*.iso",
+            target_dir: "/tmp/iso",
+            target_queue_id: null,
+            speed_limit_bps: null,
+            created_at: 20,
+          },
+        },
+      ],
+    });
+
+    let state = useAppStore.getState();
+    expect(state.metricsById["dl-seed"]?.upload_speed_bps).toBe(256 * 1024);
+    expect(state.metricsById["dl-seed"]?.uploaded_bytes).toBe(1024);
+    expect(state.metricsById["dl-seed"]?.active_connections).toBe(3);
+    expect(state.settings?.torrent_global_upload_limit).toBe(512 * 1024);
+    expect(state.settings?.torrent_default_seed_ratio).toBeNull();
+    expect(state.routingRules.map((r) => r.id)).toEqual(["r2", "r1"]);
+
+    useAppStore.getState().applyEventBatch({
+      progress: [],
+      events: [{ event: "routing_rule_removed", id: "r2" }],
+    });
+    state = useAppStore.getState();
+    expect(state.routingRules.map((r) => r.id)).toEqual(["r1"]);
+  });
 });

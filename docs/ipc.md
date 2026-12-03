@@ -53,9 +53,12 @@ Queues a new download in the running core instance. Only `"url"` is required; al
   "dir": "/home/user/Downloads/Disk Images",
   "queue_id": "default",
   "checksum": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
-  "mime_type": "application/x-iso9660-image"
+  "mime_type": "application/x-iso9660-image",
+  "ytdlp_format": "bestvideo+bestaudio/best"
 }
 ```
+
+If `"ytdlp_format"` is provided, the download is routed through the configured external `yt-dlp` binary with that `-f` format selector.
 
 Response on success:
 
@@ -67,6 +70,20 @@ Cookie handling:
 - `cookies` is attached only to HTTP requests for that specific download.
 - `cookies` is never written to logs or `.part.photon` sidecar files.
 - `cookies` is persisted to SQLite only when the user enables `keep_cookies_for_resume` in settings. Otherwise it is kept in memory for the current session only.
+
+### `status`
+
+Queries active, queued, and seeding download counts, aggregate download speed, and external `yt-dlp` availability. Never triggers UI focus or launches the desktop application.
+
+```json
+{"type":"status"}
+```
+
+Response:
+
+```json
+{"ok":true,"active_count":2,"queued_count":1,"seeding_count":0,"total_speed_bps":1048576,"ytdlp_available":true}
+```
 
 ### `focus`
 
@@ -96,4 +113,4 @@ Error response:
 {"ok":false,"error":"invalid URL 'not-a-url': relative URL without a base"}
 ```
 
-Optional fields (`id`, `version`, `message`, `error`) are omitted when not applicable.
+Optional fields (`id`, `version`, `message`, `error`, `active_count`, `queued_count`, `seeding_count`, `total_speed_bps`, `ytdlp_available`) are omitted when not applicable.

@@ -41,6 +41,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.4.0" date="2026-12-03">
+      <description>
+        <p>Added selective torrent file picking, torrent metadata preview, per-torrent and global upload limits, seeding ratio controls, smart domain/filename routing rules, browser extension v2 with one-click yt-dlp media grab, whole-page batch link grabber, and live active-downloads badge, plus RPM release packaging.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-01">
       <description>
         <p>Initial release of Photon with multi-connection HTTP(S) engine, crash-safe resume, dynamic work-stealing, queues and scheduling, desktop UI, CLI, and Chrome/Firefox browser integration.</p>

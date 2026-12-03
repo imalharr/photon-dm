@@ -13,7 +13,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::CoreError;
 use crate::manager::Manager;
-use crate::models::AddDownloadRequest;
+use crate::models::{AddDownloadRequest, CoreStatusSummary};
 
 /// Protocol version reported in `Ping` responses.
 pub const IPC_PROTOCOL_VERSION: u32 = 1;
@@ -78,7 +78,12 @@ pub enum IpcRequest {
         /// Optional MIME type hint for initial categorization.
         #[serde(default)]
         mime_type: Option<String>,
+        /// Optional `yt-dlp` format selector to route this download through external `yt-dlp`.
+        #[serde(default)]
+        ytdlp_format: Option<String>,
     },
+    /// Query active/queued download counts and yt-dlp availability (never auto-launches UI).
+    Status,
     /// Request the running desktop UI to bring its window to the foreground.
     Focus,
 }
@@ -87,6 +92,7 @@ impl fmt::Debug for IpcRequest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Ping => f.write_str("IpcRequest::Ping"),
+            Self::Status => f.write_str("IpcRequest::Status"),
             Self::Focus => f.write_str("IpcRequest::Focus"),
             Self::AddDownload {
                 url,
@@ -100,6 +106,7 @@ impl fmt::Debug for IpcRequest {
                 queue_id,
                 checksum,
                 mime_type,
+                ytdlp_format,
             } => f
                 .debug_struct("IpcRequest::AddDownload")
                 .field("url", url)
@@ -113,6 +120,7 @@ impl fmt::Debug for IpcRequest {
                 .field("queue_id", queue_id)
                 .field("checksum", checksum)
                 .field("mime_type", mime_type)
+                .field("ytdlp_format", ytdlp_format)
                 .finish(),
         }
     }
@@ -135,6 +143,21 @@ pub struct IpcResponse {
     /// Error message when `ok == false`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Active download count returned by `Status`, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_count: Option<usize>,
+    /// Queued download count returned by `Status`, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queued_count: Option<usize>,
+    /// Seeding torrent count returned by `Status`, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seeding_count: Option<usize>,
+    /// Aggregate transfer speed in bytes/sec returned by `Status`, if applicable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_speed_bps: Option<u64>,
+    /// Whether external `yt-dlp` is available, returned by `Status`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ytdlp_available: Option<bool>,
 }
 
 impl IpcResponse {
@@ -147,6 +170,11 @@ impl IpcResponse {
             version: None,
             message,
             error: None,
+            active_count: None,
+            queued_count: None,
+            seeding_count: None,
+            total_speed_bps: None,
+            ytdlp_available: None,
         }
     }
 
@@ -159,6 +187,11 @@ impl IpcResponse {
             version: Some(IPC_PROTOCOL_VERSION),
             message: Some("pong".to_owned()),
             error: None,
+            active_count: None,
+            queued_count: None,
+            seeding_count: None,
+            total_speed_bps: None,
+            ytdlp_available: None,
         }
     }
 
@@ -171,6 +204,28 @@ impl IpcResponse {
             version: None,
             message: Some("queued".to_owned()),
             error: None,
+            active_count: None,
+            queued_count: None,
+            seeding_count: None,
+            total_speed_bps: None,
+            ytdlp_available: None,
+        }
+    }
+
+    /// Success response for `Status`.
+    #[must_use]
+    pub fn status(summary: CoreStatusSummary) -> Self {
+        Self {
+            ok: true,
+            id: None,
+            version: None,
+            message: None,
+            error: None,
+            active_count: Some(summary.active_count),
+            queued_count: Some(summary.queued_count),
+            seeding_count: Some(summary.seeding_count),
+            total_speed_bps: Some(summary.total_speed_bps),
+            ytdlp_available: Some(summary.ytdlp_available),
         }
     }
 
@@ -183,6 +238,11 @@ impl IpcResponse {
             version: None,
             message: None,
             error: Some(msg.into()),
+            active_count: None,
+            queued_count: None,
+            seeding_count: None,
+            total_speed_bps: None,
+            ytdlp_available: None,
         }
     }
 }
@@ -382,6 +442,7 @@ async fn handle_connection(stream: UnixStream, manager: Manager) -> Result<(), C
 fn dispatch_request(req: IpcRequest, manager: &Manager) -> IpcResponse {
     match req {
         IpcRequest::Ping => IpcResponse::pong(),
+        IpcRequest::Status => IpcResponse::status(manager.status_summary()),
         IpcRequest::Focus => {
             manager.emit_focus_requested();
             IpcResponse::ok(Some("focus_requested".to_owned()))
@@ -398,6 +459,7 @@ fn dispatch_request(req: IpcRequest, manager: &Manager) -> IpcResponse {
             queue_id,
             checksum,
             mime_type,
+            ytdlp_format,
         } => {
             let add_req = AddDownloadRequest {
                 url,
@@ -411,6 +473,7 @@ fn dispatch_request(req: IpcRequest, manager: &Manager) -> IpcResponse {
                 user_agent,
                 checksum_expected: checksum,
                 mime_type,
+                ytdlp_format,
                 ..AddDownloadRequest::default()
             };
             match manager.add_download(add_req) {

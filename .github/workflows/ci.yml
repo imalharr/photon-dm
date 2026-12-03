@@ -30,7 +30,9 @@ jobs:
             patchelf \
             pkg-config \
             build-essential \
-            appstream
+            appstream \
+            desktop-file-utils \
+            python3-yaml
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -73,5 +75,5 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Validate AppStream metainfo
-        run: appstreamcli validate --no-net packaging/linux/io.github.imalharr.Photon.metainfo.xml
+      - name: Validate packaging and workflows
+        run: ./scripts/validate-packaging.sh --check-cargo

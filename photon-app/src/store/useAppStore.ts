@@ -8,6 +8,7 @@ import type {
   HostLimitItem,
   LiveTransferMetrics,
   QueueRecord,
+  RoutingRule,
   SidebarFilter,
   SortColumn,
   SortDirection,
@@ -25,12 +26,21 @@ function nextToastId(): string {
   return `toast-${toastCounter}-${Date.now()}`;
 }
 
+function sortRoutingRules(rules: RoutingRule[]): RoutingRule[] {
+  return [...rules].sort((a, b) => {
+    if (b.priority !== a.priority) return b.priority - a.priority;
+    if (a.created_at !== b.created_at) return a.created_at - b.created_at;
+    return a.id.localeCompare(b.id);
+  });
+}
+
 export type ActiveView = "downloads" | "queues" | "settings";
 
 interface AppStoreState {
   downloads: DownloadRecord[];
   metricsById: Record<string, LiveTransferMetrics>;
   queues: QueueRecord[];
+  routingRules: RoutingRule[];
   settings: AppSettings | null;
   hostLimits: HostLimitItem[];
   bandwidthYield: BandwidthYieldStatus | null;
@@ -73,12 +83,15 @@ interface AppStoreState {
   clearToasts: () => void;
   upsertQueue: (queue: QueueRecord) => void;
   removeQueueLocal: (id: string) => void;
+  upsertRoutingRule: (rule: RoutingRule) => void;
+  removeRoutingRuleLocal: (id: string) => void;
 }
 
 export const useAppStore = create<AppStoreState>((set, get) => ({
   downloads: [],
   metricsById: {},
   queues: [],
+  routingRules: [],
   settings: null,
   hostLimits: [],
   bandwidthYield: null,
@@ -99,18 +112,23 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   refreshAll: async () => {
     try {
-      const [downloads, queues, settings, hostLimits, bandwidthYield] = await Promise.all([
-        api.listDownloads(),
-        api.listQueues(),
-        api.getSettings(),
-        api.listHostLimits(),
-        typeof api.getBandwidthYieldStatus === "function"
-          ? api.getBandwidthYieldStatus().catch(() => null)
-          : Promise.resolve(null),
-      ]);
+      const [downloads, queues, settings, hostLimits, bandwidthYield, routingRules] =
+        await Promise.all([
+          api.listDownloads(),
+          api.listQueues(),
+          api.getSettings(),
+          api.listHostLimits(),
+          typeof api.getBandwidthYieldStatus === "function"
+            ? api.getBandwidthYieldStatus().catch(() => null)
+            : Promise.resolve(null),
+          typeof api.listRoutingRules === "function"
+            ? api.listRoutingRules().catch(() => [])
+            : Promise.resolve([]),
+        ]);
       set({
         downloads,
         queues,
+        routingRules: sortRoutingRules(routingRules),
         settings,
         hostLimits,
         bandwidthYield,
@@ -144,6 +162,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((state) => {
       let downloads = state.downloads;
       let queues = state.queues;
+      let routingRules = state.routingRules;
       let metricsById = state.metricsById;
       let selectedIds = state.selectedIds;
       let filter = state.filter;
@@ -151,6 +170,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       let bandwidthYield = state.bandwidthYield;
       let downloadsCloned = false;
       let queuesCloned = false;
+      let rulesCloned = false;
       let metricsCloned = false;
 
       const ensureDownloads = () => {
@@ -163,6 +183,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         if (!queuesCloned) {
           queues = [...queues];
           queuesCloned = true;
+        }
+      };
+      const ensureRules = () => {
+        if (!rulesCloned) {
+          routingRules = [...routingRules];
+          rulesCloned = true;
         }
       };
       const ensureMetrics = () => {
@@ -193,6 +219,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                 bytes_done: snap.bytes_done,
                 size: snap.total ?? existing.size,
                 status: snap.status,
+                uploaded_bytes: snap.uploaded_bytes ?? existing.uploaded_bytes,
               };
             }
           }
@@ -206,6 +233,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             active_connections: snap.active_connections,
             segments: snap.segments,
             speed_history: history,
+            upload_speed_bps: snap.upload_speed_bps ?? prev?.upload_speed_bps ?? 0,
+            uploaded_bytes: snap.uploaded_bytes ?? prev?.uploaded_bytes ?? 0,
           };
         }
       }
@@ -233,6 +262,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
             if (
               ev.download.status !== "downloading" &&
               ev.download.status !== "probing" &&
+              ev.download.status !== "seeding" &&
               metricsById[ev.download.id]
             ) {
               ensureMetrics();
@@ -240,6 +270,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
               metricsById[ev.download.id] = {
                 ...prev,
                 speed_bps: 0,
+                upload_speed_bps: 0,
                 active_connections: 0,
               };
             }
@@ -300,12 +331,37 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
                   typeof s.allow_power_actions === "boolean"
                     ? s.allow_power_actions
                     : settings.allow_power_actions,
+                torrent_global_upload_limit:
+                  typeof s.torrent_global_upload_limit === "number"
+                    ? s.torrent_global_upload_limit
+                    : settings.torrent_global_upload_limit,
+                torrent_default_seed_ratio:
+                  s.torrent_default_seed_ratio === null ||
+                  typeof s.torrent_default_seed_ratio === "number"
+                    ? s.torrent_default_seed_ratio
+                    : settings.torrent_default_seed_ratio,
               };
             }
             break;
           }
           case "bandwidth_yield_changed": {
             bandwidthYield = ev.status;
+            break;
+          }
+          case "routing_rule_updated": {
+            ensureRules();
+            const idx = routingRules.findIndex((r) => r.id === ev.rule.id);
+            if (idx >= 0) {
+              routingRules[idx] = ev.rule;
+            } else {
+              routingRules.push(ev.rule);
+            }
+            routingRules = sortRoutingRules(routingRules);
+            break;
+          }
+          case "routing_rule_removed": {
+            ensureRules();
+            routingRules = routingRules.filter((r) => r.id !== ev.id);
             break;
           }
           default:
@@ -316,6 +372,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return {
         downloads,
         queues,
+        routingRules,
         metricsById,
         selectedIds,
         filter,
@@ -452,5 +509,21 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         state.filter.kind === "queue" && state.filter.queueId === id
           ? { kind: "status", value: "all" }
           : state.filter,
+    })),
+
+  upsertRoutingRule: (rule) =>
+    set((state) => {
+      const idx = state.routingRules.findIndex((r) => r.id === rule.id);
+      if (idx >= 0) {
+        const next = [...state.routingRules];
+        next[idx] = rule;
+        return { routingRules: sortRoutingRules(next) };
+      }
+      return { routingRules: sortRoutingRules([...state.routingRules, rule]) };
+    }),
+
+  removeRoutingRuleLocal: (id) =>
+    set((state) => ({
+      routingRules: state.routingRules.filter((r) => r.id !== id),
     })),
 }));

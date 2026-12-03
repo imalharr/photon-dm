@@ -17,6 +17,12 @@ export const DEFAULT_MIN_SIZE_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 export const ALT_BYPASS_WINDOW_MS = 3000;
 
+export const BADGE_ALARM_NAME = "photon-badge-refresh";
+
+export const BADGE_POLL_PERIOD_MINUTES = 0.5;
+
+export const BADGE_BACKGROUND_COLOR = "#e5a93c";
+
 export const DEFAULT_SETTINGS: ExtensionSettings = {
   enabled: true,
   minSizeBytes: DEFAULT_MIN_SIZE_BYTES,

@@ -137,6 +137,26 @@ async fn handle_request(
             let running = is_instance_running(socket_path).await;
             HostResponse::pong(running)
         }
+        HostRequest::Status => {
+            if !is_instance_running(socket_path).await {
+                return HostResponse::status_stopped();
+            }
+            match send_request(socket_path, &IpcRequest::Status).await {
+                Ok(resp) if resp.ok => HostResponse::status(
+                    resp.active_count.unwrap_or(0),
+                    resp.queued_count.unwrap_or(0),
+                    resp.ytdlp_available,
+                ),
+                Ok(resp) => HostResponse::err(
+                    resp.error
+                        .unwrap_or_else(|| "photon-core rejected status query".to_owned()),
+                ),
+                Err(err) => {
+                    warn!(%err, "IPC status query failed");
+                    HostResponse::status_stopped()
+                }
+            }
+        }
         HostRequest::Add {
             url,
             referrer,
@@ -145,6 +165,7 @@ async fn handle_request(
             filename,
             size,
             mime,
+            ytdlp_format,
         } => {
             if url.trim().is_empty() {
                 return HostResponse::err("url must not be empty");
@@ -162,6 +183,7 @@ async fn handle_request(
                 queue_id: None,
                 checksum: None,
                 mime_type: mime,
+                ytdlp_format,
             };
 
             if is_instance_running(socket_path).await {
@@ -180,6 +202,86 @@ async fn handle_request(
             match send_request(socket_path, &ipc_request).await {
                 Ok(resp) => map_ipc_response(resp),
                 Err(err) => HostResponse::err(format!("IPC request failed: {err}")),
+            }
+        }
+        HostRequest::AddBatch { items } => {
+            if items.is_empty() {
+                return HostResponse::err("items must not be empty");
+            }
+
+            let mut launched = is_instance_running(socket_path).await;
+            if !launched {
+                if let Err(err) = launch_app_and_wait(socket_path, launch_timeout).await {
+                    return HostResponse::err(err);
+                }
+                launched = true;
+            }
+
+            let total = items.len();
+            let mut ids = Vec::new();
+            let mut first_error: Option<String> = None;
+
+            for item in items {
+                if item.url.trim().is_empty() {
+                    first_error.get_or_insert_with(|| "url must not be empty".to_owned());
+                    continue;
+                }
+
+                let ipc_request = IpcRequest::AddDownload {
+                    url: item.url,
+                    referrer: item.referrer,
+                    cookies: item.cookies,
+                    headers: Vec::new(),
+                    filename_hint: item.filename,
+                    size_hint: item.size,
+                    user_agent: item.user_agent,
+                    dir: None,
+                    queue_id: None,
+                    checksum: None,
+                    mime_type: item.mime,
+                    ytdlp_format: item.ytdlp_format,
+                };
+
+                let mut resp = send_request(socket_path, &ipc_request).await;
+                if resp.is_err() && launched {
+                    // Socket may have closed between probe and first item; attempt relaunch once.
+                    if launch_app_and_wait(socket_path, launch_timeout)
+                        .await
+                        .is_ok()
+                    {
+                        resp = send_request(socket_path, &ipc_request).await;
+                    }
+                    launched = false;
+                }
+
+                match resp {
+                    Ok(ipc_resp) if ipc_resp.ok => {
+                        if let Some(id) = ipc_resp.id {
+                            ids.push(id);
+                        }
+                    }
+                    Ok(ipc_resp) => {
+                        first_error.get_or_insert_with(|| {
+                            ipc_resp
+                                .error
+                                .unwrap_or_else(|| "photon-core rejected download".to_owned())
+                        });
+                    }
+                    Err(err) => {
+                        first_error.get_or_insert_with(|| format!("IPC request failed: {err}"));
+                    }
+                }
+            }
+
+            if !ids.is_empty() {
+                let message =
+                    (ids.len() < total).then(|| format!("queued {} of {total}", ids.len()));
+                HostResponse::batch_added(ids, message)
+            } else {
+                HostResponse::err(
+                    first_error
+                        .unwrap_or_else(|| "photon-core rejected all batch items".to_owned()),
+                )
             }
         }
     }

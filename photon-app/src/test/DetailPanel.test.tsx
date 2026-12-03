@@ -1,8 +1,22 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { api } from "../api/tauri";
 import { DetailPanel } from "../components/DetailPanel";
 import { useAppStore } from "../store/useAppStore";
 import type { DownloadRecord } from "../types";
+
+const {
+  getTorrentDetailsMock,
+  setTorrentFilesMock,
+  setTorrentOptionsMock,
+  stopSeedingMock,
+} = vi.hoisted(() => ({
+  getTorrentDetailsMock: vi.fn(),
+  setTorrentFilesMock: vi.fn(),
+  setTorrentOptionsMock: vi.fn(),
+  stopSeedingMock: vi.fn(),
+}));
 
 vi.mock("../api/tauri", () => ({
   isTauriRuntime: () => false,
@@ -13,6 +27,10 @@ vi.mock("../api/tauri", () => ({
     openFolder: vi.fn().mockResolvedValue(undefined),
     streamTorrentVideo: vi.fn().mockResolvedValue({ url: "", filename: "", size: 0 }),
     setGlobalSpeedLimit: vi.fn().mockResolvedValue(undefined),
+    getTorrentDetails: getTorrentDetailsMock,
+    setTorrentFiles: setTorrentFilesMock,
+    setTorrentOptions: setTorrentOptionsMock,
+    stopSeeding: stopSeedingMock,
   },
 }));
 
@@ -112,7 +130,11 @@ describe("DetailPanel SpeedCurve, tray resizing, and copy link", () => {
   });
 
   afterEach(() => {
-    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    getTorrentDetailsMock.mockReset();
+    setTorrentFilesMock.mockReset();
+    setTorrentOptionsMock.mockReset();
+    stopSeedingMock.mockReset();
   });
 
   it("handles 0 and 1 speed samples gracefully without gradient or hover readout", () => {
@@ -244,5 +266,104 @@ describe("DetailPanel SpeedCurve, tray resizing, and copy link", () => {
         ]),
       );
     });
+  });
+
+  it("renders torrent upload stats, files checklist, options, and Stop seeding action", async () => {
+    const user = userEvent.setup();
+    const torrentDl = makeDownload({
+      id: "dl-tor",
+      url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Multi",
+      filename: "Multi",
+      size: 4096,
+      bytes_done: 4096,
+      status: "seeding",
+      uploaded_bytes: 2048,
+      torrent_only_files: [0, 1],
+      torrent_upload_limit: null,
+      torrent_seed_policy: { mode: "ratio", value: 1.5 },
+    });
+
+    getTorrentDetailsMock.mockResolvedValue({
+      id: "dl-tor",
+      info_hash: "0123456789abcdef0123456789abcdef01234567",
+      files: [
+        { file_id: 0, path: "a.bin", size: 2048, bytes_done: 2048, selected: true },
+        { file_id: 1, path: "b.bin", size: 2048, bytes_done: 2048, selected: true },
+      ],
+      uploaded_bytes: 2048,
+      upload_speed_bps: 512 * 1024,
+      seed_ratio: 0.5,
+      upload_limit_bps: null,
+      seed_policy: { mode: "ratio", value: 1.5 },
+      effective_seed_ratio: 1.5,
+      seeding: true,
+    });
+    setTorrentFilesMock.mockResolvedValue({ ...torrentDl, torrent_only_files: [0] });
+    setTorrentOptionsMock.mockResolvedValue({
+      ...torrentDl,
+      torrent_upload_limit: 512 * 1024,
+    });
+    stopSeedingMock.mockResolvedValue(undefined);
+
+    useAppStore.setState({
+      downloads: [torrentDl],
+      selectedIds: ["dl-tor"],
+      lastSelectedId: "dl-tor",
+      metricsById: {
+        "dl-tor": {
+          speed_bps: 0,
+          active_connections: 3,
+          segments: [],
+          speed_history: [0, 0],
+          upload_speed_bps: 512 * 1024,
+          uploaded_bytes: 2048,
+        },
+      },
+    });
+
+    render(<DetailPanel />);
+
+    expect(await screen.findByLabelText("Torrent files")).toBeInTheDocument();
+    expect(screen.getByText(/512 KiB\/s · 2\.00 KiB · 0\.50x \/ 1\.50x/i)).toBeInTheDocument();
+
+    // Unchecking one of two files invokes setTorrentFiles([0])
+    await user.click(screen.getByLabelText(/b\.bin/i));
+    await waitFor(() => {
+      expect(setTorrentFilesMock).toHaveBeenCalledWith("dl-tor", [0]);
+    });
+
+    // Attempting to uncheck the last remaining file is blocked with toast
+    setTorrentFilesMock.mockClear();
+    await user.click(screen.getByLabelText(/a\.bin/i));
+    expect(setTorrentFilesMock).not.toHaveBeenCalled();
+    expect(useAppStore.getState().toasts).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "error",
+          message: "At least one file must remain selected",
+        }),
+      ]),
+    );
+
+    // Changing upload cap invokes setTorrentOptions
+    await user.selectOptions(
+      screen.getByLabelText("Torrent upload cap"),
+      String(512 * 1024),
+    );
+    await waitFor(() => {
+      expect(setTorrentOptionsMock).toHaveBeenCalledWith({
+        id: "dl-tor",
+        upload_limit: 512 * 1024,
+        seed_policy: { mode: "ratio", value: 1.5 },
+      });
+    });
+
+    // Stop seeding invokes stopSeeding
+    await user.click(screen.getByRole("button", { name: "Stop seeding" }));
+    expect(stopSeedingMock).toHaveBeenCalledWith("dl-tor");
+
+    // Pause transfer is also enabled for seeding
+    await user.click(screen.getByRole("button", { name: "Pause transfer" }));
+    expect(api.pauseDownload).toHaveBeenCalledWith("dl-tor");
   });
 });

@@ -150,36 +150,52 @@ fn maybe_notify(
     ui_settings: &UiSettingsStore,
     last_status: &mut HashMap<String, DownloadState>,
 ) {
+    if let Some((title, body)) =
+        notification_for_event(event, ui_settings.get().notifications_enabled, last_status)
+    {
+        send_desktop_notification(title, &body);
+    }
+}
+
+fn notification_for_event(
+    event: &CoreEvent,
+    notifications_enabled: bool,
+    last_status: &mut HashMap<String, DownloadState>,
+) -> Option<(&'static str, String)> {
     match event {
         CoreEvent::DownloadAdded { download } => {
             last_status.insert(download.id.clone(), download.status);
+            None
         }
         CoreEvent::DownloadRemoved { id } => {
             last_status.remove(id);
+            None
         }
         CoreEvent::DownloadUpdated { download } => {
             let prev = last_status.insert(download.id.clone(), download.status);
-            if !ui_settings.get().notifications_enabled {
-                return;
+            if !notifications_enabled {
+                return None;
             }
             let name = download
                 .filename
                 .as_deref()
                 .unwrap_or(download.url.as_str());
             match download.status {
-                DownloadState::Completed | DownloadState::Verified => {
-                    let already_completed = matches!(
+                DownloadState::Seeding | DownloadState::Completed | DownloadState::Verified => {
+                    let transitioned_from_active = matches!(
                         prev,
-                        Some(DownloadState::Completed | DownloadState::Verified)
+                        Some(
+                            DownloadState::Queued
+                                | DownloadState::Probing
+                                | DownloadState::Downloading
+                        )
                     );
-                    if !already_completed {
-                        send_desktop_notification("Download complete", name);
-                    }
+                    transitioned_from_active.then(|| ("Download complete", name.to_owned()))
                 }
                 DownloadState::ChecksumMismatch
                     if prev != Some(DownloadState::ChecksumMismatch) =>
                 {
-                    send_desktop_notification("Checksum mismatch", name);
+                    Some(("Checksum mismatch", name.to_owned()))
                 }
                 DownloadState::Failed if prev != Some(DownloadState::Failed) => {
                     let detail = download
@@ -187,12 +203,12 @@ fn maybe_notify(
                         .as_deref()
                         .map(|e| format!("{name}: {e}"))
                         .unwrap_or_else(|| name.to_owned());
-                    send_desktop_notification("Download failed", &detail);
+                    Some(("Download failed", detail))
                 }
-                _ => {}
+                _ => None,
             }
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -346,10 +362,96 @@ pub fn run(initial_urls: Vec<String>) {
             commands::get_bandwidth_yield_status,
             commands::detect_ytdlp,
             commands::probe_media_url,
+            commands::probe_torrent,
+            commands::get_torrent_details,
+            commands::set_torrent_files,
+            commands::set_torrent_options,
+            commands::stop_seeding,
+            commands::list_routing_rules,
+            commands::create_routing_rule,
+            commands::update_routing_rule,
+            commands::delete_routing_rule,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
         error!(%err, "Photon desktop application exited with error");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use photon_core::{Category, DownloadRecord, SeedRatioPolicy};
+
+    use super::*;
+
+    fn sample_record(id: &str, status: DownloadState) -> DownloadRecord {
+        DownloadRecord {
+            id: id.to_owned(),
+            url: "https://example.com/ubuntu.iso".to_owned(),
+            final_url: None,
+            filename: Some("ubuntu.iso".to_owned()),
+            dir: PathBuf::from("/tmp"),
+            size: Some(1024),
+            bytes_done: 1024,
+            status,
+            error: None,
+            created_at: 1,
+            finished_at: None,
+            queue_id: "default".to_owned(),
+            category: Category::Other,
+            referrer: None,
+            cookies_ref: None,
+            had_cookies: false,
+            headers: Vec::new(),
+            user_agent: None,
+            checksum_expected: None,
+            checksum_actual: None,
+            priority: 0,
+            position: 0,
+            file_missing: false,
+            mirror_urls: Vec::new(),
+            ytdlp_format: None,
+            torrent_only_files: None,
+            torrent_upload_limit: None,
+            torrent_seed_policy: SeedRatioPolicy::Default,
+            uploaded_bytes: 0,
+            speed_limit: None,
+        }
+    }
+
+    #[test]
+    fn notification_fires_once_across_seeding_to_completed_transition() {
+        let mut last_status = HashMap::new();
+        let added = CoreEvent::DownloadAdded {
+            download: sample_record("tor-1", DownloadState::Queued),
+        };
+        assert_eq!(notification_for_event(&added, true, &mut last_status), None);
+
+        let downloading = CoreEvent::DownloadUpdated {
+            download: sample_record("tor-1", DownloadState::Downloading),
+        };
+        assert_eq!(
+            notification_for_event(&downloading, true, &mut last_status),
+            None
+        );
+
+        let seeding = CoreEvent::DownloadUpdated {
+            download: sample_record("tor-1", DownloadState::Seeding),
+        };
+        assert_eq!(
+            notification_for_event(&seeding, true, &mut last_status),
+            Some(("Download complete", "ubuntu.iso".to_owned()))
+        );
+
+        let completed = CoreEvent::DownloadUpdated {
+            download: sample_record("tor-1", DownloadState::Completed),
+        };
+        assert_eq!(
+            notification_for_event(&completed, true, &mut last_status),
+            None
+        );
     }
 }

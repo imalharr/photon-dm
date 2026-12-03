@@ -21,12 +21,17 @@ use crate::checksum::{ChecksumResult, ExpectedChecksum, verify_file_checksum};
 use crate::db::{Database, unix_now_secs};
 use crate::error::CoreError;
 use crate::models::{
-    AddDownloadRequest, CoreEvent, DEFAULT_QUEUE_ID, DownloadFilter, DownloadRecord, DownloadState,
-    PostAction, ProbeInfo, QueueRecord, QueueUpdate, SegmentSnapshot, Settings, SpeedLimitTarget,
+    AddDownloadRequest, CoreEvent, CoreStatusSummary, DEFAULT_QUEUE_ID, DownloadFilter,
+    DownloadRecord, DownloadState, PostAction, ProbeInfo, QueueRecord, QueueUpdate,
+    SeedRatioPolicy, SegmentSnapshot, Settings, SpeedLimitTarget, resolve_effective_seed_ratio,
 };
 use crate::post_action::{PostActionExecutor, SystemPostActionExecutor};
+use crate::rules::{self, RoutingRule, RoutingRuleInput};
 use crate::schedule::{Clock, QueueSchedule, SystemClock};
-use crate::torrent::{self, TorrentEngine, TorrentStreamInfo};
+use crate::torrent::{
+    self, TorrentDetails, TorrentEngine, TorrentFileProgress, TorrentMetadataPreview,
+    TorrentStreamInfo,
+};
 use crate::unpack;
 use crate::ytdlp::{self, MediaProbeInfo, YtdlpStatus};
 
@@ -77,6 +82,7 @@ enum StopReason {
     SchedulePause,
     UserCancel,
     Shutdown,
+    CompleteSeeding,
 }
 
 #[derive(Clone)]
@@ -100,18 +106,14 @@ impl TaskControl {
             Self::Torrent(n) | Self::Ytdlp(n) => n.notify_waiters(),
         }
     }
-
-    fn set_speed_limit(&self, bytes_per_sec: u64) {
-        if let Self::Http(c) = self {
-            c.set_speed_limit(bytes_per_sec);
-        }
-    }
 }
 
 struct ActiveTask {
     queue_id: String,
     controller: TaskControl,
     stop_reason: Option<StopReason>,
+    is_seeding: bool,
+    speed_bps: u64,
 }
 
 struct ManagerRuntime {
@@ -131,7 +133,7 @@ impl ManagerRuntime {
     fn active_count_in_queue(&self, queue_id: &str) -> usize {
         self.active
             .values()
-            .filter(|task| task.queue_id == queue_id)
+            .filter(|task| task.queue_id == queue_id && !task.is_seeding)
             .count()
     }
 
@@ -252,9 +254,10 @@ impl Manager {
         let inner = Arc::new(ManagerInner {
             db,
             downloader,
-            torrent_engine: Arc::new(TorrentEngine::new(
+            torrent_engine: Arc::new(TorrentEngine::with_limits(
                 config.downloads_dir.join("Torrents"),
                 settings.global_speed_limit,
+                settings.torrent_global_upload_limit,
             )),
             clock,
             post_actions,
@@ -327,15 +330,20 @@ impl Manager {
             _ => None,
         };
 
-        let queue_ref = req.queue_id.as_deref().unwrap_or(DEFAULT_QUEUE_ID);
-        let queue = self
-            .inner
-            .db
-            .get_queue(queue_ref)?
-            .ok_or_else(|| CoreError::NotFound {
-                kind: "queue",
-                id: queue_ref.to_owned(),
-            })?;
+        let torrent_seed_policy = req.torrent_seed_policy.validate()?;
+        let torrent_only_files = match req.torrent_only_files {
+            Some(mut ids) => {
+                ids.sort_unstable();
+                ids.dedup();
+                if ids.is_empty() {
+                    return Err(CoreError::InvalidArgument(
+                        "at least one torrent file must be selected".to_owned(),
+                    ));
+                }
+                Some(ids)
+            }
+            None => None,
+        };
 
         // Separate any Cookie header out of headers so cookies never enter headers_json.
         let mut clean_headers = Vec::with_capacity(req.headers.len());
@@ -361,19 +369,64 @@ impl Manager {
         };
         let had_cookies = cookie_value.is_some();
 
-        let sanitized_filename = req
+        let explicit_filename_hint = req
             .filename_hint
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(sanitize_filename)
-            .or_else(|| {
-                if is_torrent {
-                    torrent::torrent_display_name(url_trimmed).map(|n| sanitize_filename(&n))
-                } else {
-                    None
-                }
-            });
+            .map(sanitize_filename);
+
+        let sanitized_filename = explicit_filename_hint.clone().or_else(|| {
+            if is_torrent {
+                torrent::torrent_display_name(url_trimmed).map(|n| sanitize_filename(&n))
+            } else {
+                None
+            }
+        });
+
+        // Evaluate smart routing rules before resolving final queue, dir, and speed cap.
+        let explicit_queue_ref = req
+            .queue_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let explicit_dir = req.dir.filter(|p| !p.as_os_str().is_empty());
+        let explicit_speed_limit = req.speed_limit.filter(|&v| v > 0);
+
+        let routing_rules = self.inner.db.list_routing_rules()?;
+        let routing_decision = rules::evaluate_routing_rules(
+            &routing_rules,
+            url_trimmed,
+            explicit_filename_hint.as_deref(),
+        );
+
+        let queue = if let Some(qref) = explicit_queue_ref {
+            self.inner
+                .db
+                .get_queue(qref)?
+                .ok_or_else(|| CoreError::NotFound {
+                    kind: "queue",
+                    id: qref.to_owned(),
+                })?
+        } else if let Some(ref rule_qid) = routing_decision.target_queue_id {
+            match self.inner.db.get_queue(rule_qid)? {
+                Some(q) => q,
+                None => self.inner.db.get_queue(DEFAULT_QUEUE_ID)?.ok_or_else(|| {
+                    CoreError::NotFound {
+                        kind: "queue",
+                        id: DEFAULT_QUEUE_ID.to_owned(),
+                    }
+                })?,
+            }
+        } else {
+            self.inner
+                .db
+                .get_queue(DEFAULT_QUEUE_ID)?
+                .ok_or_else(|| CoreError::NotFound {
+                    kind: "queue",
+                    id: DEFAULT_QUEUE_ID.to_owned(),
+                })?
+        };
 
         // Validate and deduplicate optional alternate mirror URLs.
         let mut clean_mirrors: Vec<String> = Vec::new();
@@ -423,19 +476,23 @@ impl Manager {
 
         let (dir, keep_cookies) = {
             let rt = self.lock_runtime();
-            let dir = req.dir.unwrap_or_else(|| {
-                if is_torrent {
-                    self.inner.torrent_engine.default_dir().to_path_buf()
-                } else {
-                    rt.settings
-                        .category_dirs
-                        .get(&category)
-                        .cloned()
-                        .unwrap_or_else(|| PathBuf::from("."))
-                }
-            });
+            let dir = explicit_dir
+                .or(routing_decision.target_dir)
+                .unwrap_or_else(|| {
+                    if is_torrent {
+                        self.inner.torrent_engine.default_dir().to_path_buf()
+                    } else {
+                        rt.settings
+                            .category_dirs
+                            .get(&category)
+                            .cloned()
+                            .unwrap_or_else(|| PathBuf::from("."))
+                    }
+                });
             (dir, rt.settings.keep_cookies_for_resume)
         };
+
+        let speed_limit = explicit_speed_limit.or(routing_decision.speed_limit_bps);
 
         let id = Uuid::new_v4().to_string();
         let position = self.inner.db.next_position_in_queue(&queue.id)?;
@@ -478,6 +535,11 @@ impl Manager {
             file_missing: false,
             mirror_urls: clean_mirrors,
             ytdlp_format,
+            torrent_only_files,
+            torrent_upload_limit: req.torrent_upload_limit,
+            torrent_seed_policy,
+            uploaded_bytes: 0,
+            speed_limit,
         };
 
         self.inner.db.insert_download(&record)?;
@@ -528,7 +590,7 @@ impl Manager {
             return Ok(());
         }
 
-        if dl.status == DownloadState::Queued {
+        if matches!(dl.status, DownloadState::Queued | DownloadState::Seeding) {
             self.inner
                 .db
                 .update_download_status(id, DownloadState::Paused, None)?;
@@ -646,6 +708,14 @@ impl Manager {
             return Ok(());
         }
 
+        if self.inner.torrent_engine.has_handle(id) {
+            let engine = Arc::clone(&self.inner.torrent_engine);
+            let dl_id = id.to_owned();
+            tokio::spawn(async move {
+                engine.delete_by_id(&dl_id, false).await;
+            });
+        }
+
         if let Some(name) = &dl.filename {
             remove_partial_files(&dl.dir, name);
         }
@@ -681,6 +751,12 @@ impl Manager {
         };
         if let Some(ctrl) = maybe_ctrl {
             ctrl.cancel();
+        } else if self.inner.torrent_engine.has_handle(id) {
+            let engine = Arc::clone(&self.inner.torrent_engine);
+            let dl_id = id.to_owned();
+            tokio::spawn(async move {
+                engine.delete_by_id(&dl_id, delete_file).await;
+            });
         }
 
         if delete_file && let Some(name) = &dl.filename {
@@ -810,15 +886,48 @@ impl Manager {
                 let _ = self.inner.event_tx.send(CoreEvent::QueueUpdated { queue });
             }
             SpeedLimitTarget::Download(id) => {
-                let rt = self.lock_runtime();
-                if let Some(task) = rt.active.get(&id) {
-                    task.controller.set_speed_limit(bytes_per_sec);
-                } else {
-                    return Err(CoreError::NotFound {
-                        kind: "active download",
-                        id,
-                    });
+                let dl = self
+                    .inner
+                    .db
+                    .get_download(&id)?
+                    .ok_or_else(|| CoreError::NotFound {
+                        kind: "download",
+                        id: id.clone(),
+                    })?;
+                let cap_opt = (bytes_per_sec > 0).then_some(bytes_per_sec);
+                self.inner.db.update_download_speed_limit(&id, cap_opt)?;
+
+                let active_ctrl = {
+                    let rt = self.lock_runtime();
+                    rt.active.get(&id).map(|t| t.controller.clone())
+                };
+
+                if let Some(ctrl) = active_ctrl {
+                    match ctrl {
+                        TaskControl::Http(c) => c.set_speed_limit(bytes_per_sec),
+                        TaskControl::Torrent(_) => {
+                            let engine = Arc::clone(&self.inner.torrent_engine);
+                            let dl_id = id.clone();
+                            let upload_limit = dl.torrent_upload_limit;
+                            tokio::spawn(async move {
+                                if let Err(err) = engine
+                                    .reconfigure_limits(&dl_id, cap_opt, upload_limit)
+                                    .await
+                                {
+                                    warn!(
+                                        id = %dl_id,
+                                        error = %err,
+                                        "failed to reconfigure torrent download speed limit"
+                                    );
+                                }
+                            });
+                        }
+                        TaskControl::Ytdlp(_) => {
+                            // yt-dlp takes `--limit-rate` at spawn time; persisted DB cap applies on next start/resume.
+                        }
+                    }
                 }
+                self.emit_download_updated(&id);
             }
         }
         Ok(())
@@ -1056,6 +1165,13 @@ impl Manager {
 
     /// Persists and applies updated settings.
     pub fn update_settings(&self, mut settings: Settings) -> Result<Settings, CoreError> {
+        if let Some(ratio) = settings.torrent_default_seed_ratio
+            && (!ratio.is_finite() || ratio < 0.0)
+        {
+            return Err(CoreError::InvalidArgument(
+                "torrent_default_seed_ratio must be a finite non-negative number".to_owned(),
+            ));
+        }
         settings.default_max_connections = settings
             .default_max_connections
             .clamp(1, photon_engine::MAX_CONNECTIONS_LIMIT);
@@ -1088,6 +1204,9 @@ impl Manager {
         };
         self.inner.downloader.set_global_speed_limit(effective);
         self.inner.torrent_engine.set_global_speed_limit(effective);
+        self.inner
+            .torrent_engine
+            .set_global_upload_limit(settings.torrent_global_upload_limit);
         let _ = self.inner.event_tx.send(CoreEvent::SettingsUpdated {
             settings: settings.clone(),
         });
@@ -1245,6 +1364,429 @@ impl Manager {
             .map_err(CoreError::InvalidState)
     }
 
+    /// Previews metadata and files for a `.torrent` file, URL, or `magnet:` URI without starting it.
+    pub async fn probe_torrent(&self, source: &str) -> Result<TorrentMetadataPreview, CoreError> {
+        self.inner
+            .torrent_engine
+            .preview(source)
+            .await
+            .map_err(CoreError::InvalidState)
+    }
+
+    /// Updates selective file picking (`torrent_only_files`) for a torrent download.
+    pub async fn set_torrent_files(
+        &self,
+        id: &str,
+        mut only_files: Vec<usize>,
+    ) -> Result<DownloadRecord, CoreError> {
+        only_files.sort_unstable();
+        only_files.dedup();
+        if only_files.is_empty() {
+            return Err(CoreError::InvalidArgument(
+                "at least one torrent file must be selected".to_owned(),
+            ));
+        }
+
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        if !torrent::is_torrent_source(&dl.url)
+            && !torrent::is_torrent_metadata(dl.filename.as_deref(), None)
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "download '{id}' is not a BitTorrent download"
+            )));
+        }
+
+        if self.inner.torrent_engine.has_handle(id) {
+            self.inner
+                .torrent_engine
+                .update_only_files(id, &only_files)
+                .await
+                .map_err(|err| {
+                    if err.contains("out of range") {
+                        CoreError::InvalidArgument(err)
+                    } else {
+                        CoreError::InvalidState(err)
+                    }
+                })?;
+        } else if torrent::extract_local_torrent_path(&dl.url).is_some_and(|p| p.exists()) {
+            let preview = self
+                .inner
+                .torrent_engine
+                .preview(&dl.url)
+                .await
+                .map_err(CoreError::InvalidState)?;
+            let file_count = preview.files.len();
+            for &fid in &only_files {
+                if fid >= file_count {
+                    return Err(CoreError::InvalidArgument(format!(
+                        "torrent file_id {fid} is out of range (torrent has {file_count} files)"
+                    )));
+                }
+            }
+        }
+
+        self.inner
+            .db
+            .update_download_torrent_only_files(id, Some(&only_files))?;
+        self.emit_download_updated(id);
+        self.inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })
+    }
+
+    /// Updates per-torrent upload speed limit and seeding ratio policy.
+    pub async fn set_torrent_options(
+        &self,
+        id: &str,
+        upload_limit: Option<u64>,
+        seed_policy: SeedRatioPolicy,
+    ) -> Result<DownloadRecord, CoreError> {
+        let seed_policy = seed_policy.validate()?;
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        if !torrent::is_torrent_source(&dl.url)
+            && !torrent::is_torrent_metadata(dl.filename.as_deref(), None)
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "download '{id}' is not a BitTorrent download"
+            )));
+        }
+
+        self.inner
+            .db
+            .update_download_torrent_options(id, upload_limit, seed_policy)?;
+
+        if self.inner.torrent_engine.has_handle(id) {
+            self.inner
+                .torrent_engine
+                .reconfigure_limits(id, dl.speed_limit, upload_limit)
+                .await
+                .map_err(CoreError::InvalidState)?;
+        }
+
+        self.emit_download_updated(id);
+        self.inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })
+    }
+
+    /// Returns file-level progress, upload stats, and seeding configuration for a torrent download.
+    /// Falls back cleanly to offline `.torrent` preview / DB stats when not currently active in `TorrentEngine`.
+    pub async fn get_torrent_details(&self, id: &str) -> Result<TorrentDetails, CoreError> {
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        if !torrent::is_torrent_source(&dl.url)
+            && !torrent::is_torrent_metadata(dl.filename.as_deref(), None)
+        {
+            return Err(CoreError::InvalidArgument(format!(
+                "download '{id}' is not a BitTorrent download"
+            )));
+        }
+
+        let global_default = self.lock_runtime().settings.torrent_default_seed_ratio;
+        let effective_seed_ratio =
+            resolve_effective_seed_ratio(dl.torrent_seed_policy, global_default);
+
+        if let Some((info_hash, files, uploaded_bytes, upload_speed_bps)) = self
+            .inner
+            .torrent_engine
+            .live_file_details(id, dl.torrent_only_files.as_deref())
+        {
+            let selected_size: u64 = files
+                .iter()
+                .filter(|f| f.selected)
+                .map(|f| f.size)
+                .fold(0u64, u64::saturating_add);
+            let basis = selected_size.max(dl.size.unwrap_or(0)).max(dl.bytes_done);
+            let seed_ratio = if basis == 0 {
+                0.0
+            } else {
+                uploaded_bytes as f64 / basis as f64
+            };
+            return Ok(TorrentDetails {
+                id: dl.id,
+                info_hash,
+                files,
+                uploaded_bytes,
+                upload_speed_bps,
+                seed_ratio,
+                upload_limit_bps: dl.torrent_upload_limit,
+                seed_policy: dl.torrent_seed_policy,
+                effective_seed_ratio,
+                seeding: dl.status == DownloadState::Seeding,
+            });
+        }
+
+        let (info_hash, files) =
+            if torrent::extract_local_torrent_path(&dl.url).is_some_and(|p| p.exists()) {
+                match self.inner.torrent_engine.preview(&dl.url).await {
+                    Ok(preview) => {
+                        let mapped = preview
+                            .files
+                            .into_iter()
+                            .map(|f| TorrentFileProgress {
+                                file_id: f.file_id,
+                                path: f.path,
+                                size: f.size,
+                                bytes_done: 0,
+                                selected: dl
+                                    .torrent_only_files
+                                    .as_ref()
+                                    .is_none_or(|sel| sel.contains(&f.file_id)),
+                            })
+                            .collect();
+                        (Some(preview.info_hash), mapped)
+                    }
+                    Err(_) => (None, Vec::new()),
+                }
+            } else {
+                (None, Vec::new())
+            };
+
+        let basis = dl.size.unwrap_or(0).max(dl.bytes_done);
+        let seed_ratio = if basis == 0 {
+            0.0
+        } else {
+            dl.uploaded_bytes as f64 / basis as f64
+        };
+
+        Ok(TorrentDetails {
+            id: dl.id,
+            info_hash,
+            files,
+            uploaded_bytes: dl.uploaded_bytes,
+            upload_speed_bps: 0,
+            seed_ratio,
+            upload_limit_bps: dl.torrent_upload_limit,
+            seed_policy: dl.torrent_seed_policy,
+            effective_seed_ratio,
+            seeding: dl.status == DownloadState::Seeding,
+        })
+    }
+
+    /// Stops an actively seeding torrent and transitions it to `DownloadState::Completed`.
+    pub fn stop_seeding(&self, id: &str) -> Result<(), CoreError> {
+        let dl = self
+            .inner
+            .db
+            .get_download(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "download",
+                id: id.to_owned(),
+            })?;
+
+        if dl.status != DownloadState::Seeding {
+            return Err(CoreError::InvalidState(format!(
+                "cannot stop seeding download in state '{}'",
+                dl.status
+            )));
+        }
+
+        let maybe_ctrl = {
+            let mut rt = self.lock_runtime();
+            if let Some(task) = rt.active.get_mut(id) {
+                task.stop_reason = Some(StopReason::CompleteSeeding);
+                Some(task.controller.clone())
+            } else {
+                None
+            }
+        };
+
+        if let Some(ctrl) = maybe_ctrl {
+            ctrl.pause();
+            return Ok(());
+        }
+
+        self.inner
+            .db
+            .update_download_status(id, DownloadState::Completed, None)?;
+        self.emit_download_updated(id);
+        self.wake_scheduler();
+        Ok(())
+    }
+
+    // ---- Smart Routing Rules ----
+
+    /// Lists all persisted smart routing rules ordered by priority descending.
+    pub fn list_routing_rules(&self) -> Result<Vec<RoutingRule>, CoreError> {
+        self.inner.db.list_routing_rules()
+    }
+
+    /// Creates a new smart routing rule.
+    pub fn create_routing_rule(&self, input: RoutingRuleInput) -> Result<RoutingRule, CoreError> {
+        let valid = input.validate()?;
+        let target_queue_id = match valid.target_queue_id {
+            Some(ref qref) => {
+                let queue = self
+                    .inner
+                    .db
+                    .get_queue(qref)?
+                    .ok_or_else(|| CoreError::NotFound {
+                        kind: "queue",
+                        id: qref.clone(),
+                    })?;
+                Some(queue.id)
+            }
+            None => None,
+        };
+
+        let rule = RoutingRule {
+            id: Uuid::new_v4().to_string(),
+            name: valid.name,
+            enabled: valid.enabled,
+            priority: valid.priority,
+            domain_pattern: valid.domain_pattern,
+            filename_pattern: valid.filename_pattern,
+            target_dir: valid.target_dir,
+            target_queue_id,
+            speed_limit_bps: valid.speed_limit_bps,
+            created_at: unix_now_secs(),
+        };
+
+        self.inner.db.insert_routing_rule(&rule)?;
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::RoutingRuleUpdated { rule: rule.clone() });
+        Ok(rule)
+    }
+
+    /// Updates an existing smart routing rule.
+    pub fn update_routing_rule(
+        &self,
+        id: &str,
+        input: RoutingRuleInput,
+    ) -> Result<RoutingRule, CoreError> {
+        let existing = self
+            .inner
+            .db
+            .get_routing_rule(id)?
+            .ok_or_else(|| CoreError::NotFound {
+                kind: "routing_rule",
+                id: id.to_owned(),
+            })?;
+
+        let valid = input.validate()?;
+        let target_queue_id = match valid.target_queue_id {
+            Some(ref qref) => {
+                let queue = self
+                    .inner
+                    .db
+                    .get_queue(qref)?
+                    .ok_or_else(|| CoreError::NotFound {
+                        kind: "queue",
+                        id: qref.clone(),
+                    })?;
+                Some(queue.id)
+            }
+            None => None,
+        };
+
+        let updated = RoutingRule {
+            id: existing.id,
+            name: valid.name,
+            enabled: valid.enabled,
+            priority: valid.priority,
+            domain_pattern: valid.domain_pattern,
+            filename_pattern: valid.filename_pattern,
+            target_dir: valid.target_dir,
+            target_queue_id,
+            speed_limit_bps: valid.speed_limit_bps,
+            created_at: existing.created_at,
+        };
+
+        self.inner.db.update_routing_rule(&updated)?;
+        let _ = self.inner.event_tx.send(CoreEvent::RoutingRuleUpdated {
+            rule: updated.clone(),
+        });
+        Ok(updated)
+    }
+
+    /// Deletes a smart routing rule by ID.
+    pub fn delete_routing_rule(&self, id: &str) -> Result<(), CoreError> {
+        let deleted = self.inner.db.delete_routing_rule(id)?;
+        if !deleted {
+            return Err(CoreError::NotFound {
+                kind: "routing_rule",
+                id: id.to_owned(),
+            });
+        }
+        let _ = self
+            .inner
+            .event_tx
+            .send(CoreEvent::RoutingRuleRemoved { id: id.to_owned() });
+        Ok(())
+    }
+
+    /// Returns a live summary of active/queued/seeding counts and `yt-dlp` availability.
+    #[must_use]
+    pub fn status_summary(&self) -> CoreStatusSummary {
+        let (active_count, seeding_count, total_speed_bps, ytdlp_path) = {
+            let rt = self.lock_runtime();
+            let mut active = 0usize;
+            let mut seeding = 0usize;
+            let mut total_speed = 0u64;
+            for task in rt.active.values() {
+                if task.is_seeding {
+                    seeding += 1;
+                } else {
+                    active += 1;
+                    total_speed = total_speed.saturating_add(task.speed_bps);
+                }
+            }
+            (active, seeding, total_speed, rt.settings.ytdlp_path.clone())
+        };
+
+        let queued_count = self
+            .inner
+            .db
+            .list_downloads(&DownloadFilter {
+                status: Some(DownloadState::Queued),
+                ..DownloadFilter::default()
+            })
+            .map_or(0, |rows| rows.len());
+
+        let ytdlp_available = ytdlp::resolve_ytdlp_binary(ytdlp_path.as_deref()).is_some();
+
+        CoreStatusSummary {
+            active_count,
+            queued_count,
+            seeding_count,
+            total_speed_bps,
+            ytdlp_available,
+        }
+    }
+
     /// Returns all currently learned per-host connection limits `(host, max_connections)`.
     #[must_use]
     pub fn list_host_limits(&self) -> Vec<(String, usize)> {
@@ -1263,7 +1805,10 @@ impl Manager {
         for dl in all {
             if matches!(
                 dl.status,
-                DownloadState::Queued | DownloadState::Probing | DownloadState::Downloading
+                DownloadState::Queued
+                    | DownloadState::Probing
+                    | DownloadState::Downloading
+                    | DownloadState::Seeding
             ) && self.pause(&dl.id).is_ok()
             {
                 count += 1;
@@ -1435,9 +1980,15 @@ impl Manager {
         dl: DownloadRecord,
         queue: &QueueRecord,
     ) -> Result<(), CoreError> {
+        let initially_completed = dl.finished_at.is_some() || dl.status == DownloadState::Seeding;
+        let initial_state = if initially_completed {
+            DownloadState::Seeding
+        } else {
+            DownloadState::Probing
+        };
         self.inner
             .db
-            .update_download_status(&dl.id, DownloadState::Probing, None)?;
+            .update_download_status(&dl.id, initial_state, None)?;
 
         let stop_notify = Arc::new(Notify::new());
         {
@@ -1448,6 +1999,8 @@ impl Manager {
                     queue_id: queue.id.clone(),
                     controller: TaskControl::Torrent(Arc::clone(&stop_notify)),
                     stop_reason: None,
+                    is_seeding: initially_completed,
+                    speed_bps: 0,
                 },
             );
         }
@@ -1459,16 +2012,28 @@ impl Manager {
         let dl_dir = dl.dir.clone();
         let initial_category = dl.category;
         let queue_id = queue.id.clone();
+        let only_files = dl.torrent_only_files.clone();
+        let download_bps = dl.speed_limit;
+        let upload_bps = dl.torrent_upload_limit;
+        let initial_uploaded_base = dl.uploaded_bytes;
 
         info!(id = %dl_id, url = %dl_url, queue = %queue.name, "starting BitTorrent download");
 
         tokio::spawn(async move {
             let started = tokio::select! {
-                res = manager.inner.torrent_engine.start(&dl_id, &dl_url, &dl_dir) => Some(res),
+                res = manager.inner.torrent_engine.start_with_options(
+                    &dl_id,
+                    &dl_url,
+                    &dl_dir,
+                    only_files,
+                    download_bps,
+                    upload_bps,
+                    initial_uploaded_base,
+                ) => Some(res),
                 () = stop_notify.notified() => None,
             };
 
-            let (torrent_id, handle) = match started {
+            let (_torrent_id, handle) = match started {
                 Some(Ok(pair)) => pair,
                 Some(Err(err_msg)) => {
                     {
@@ -1491,8 +2056,21 @@ impl Manager {
                     };
                     let next_state = match stop_reason {
                         Some(StopReason::UserCancel) => DownloadState::Cancelled,
-                        Some(StopReason::SchedulePause) => DownloadState::Queued,
-                        Some(StopReason::Shutdown) => DownloadState::Downloading,
+                        Some(StopReason::CompleteSeeding) => DownloadState::Completed,
+                        Some(StopReason::SchedulePause) => {
+                            if initially_completed {
+                                DownloadState::Seeding
+                            } else {
+                                DownloadState::Queued
+                            }
+                        }
+                        Some(StopReason::Shutdown) => {
+                            if initially_completed {
+                                DownloadState::Seeding
+                            } else {
+                                DownloadState::Downloading
+                            }
+                        }
                         _ => DownloadState::Paused,
                     };
                     let _ = manager
@@ -1506,7 +2084,11 @@ impl Manager {
             };
 
             let mut ticker = tokio::time::interval(Duration::from_millis(250));
-            let mut last_name: Option<String> = None;
+            let mut last_name: Option<String> = dl.filename.clone();
+            let mut completed_once = initially_completed;
+            let mut emitted_seeding = initially_completed;
+            let mut last_persisted_uploaded = initial_uploaded_base;
+            let mut last_uploaded_persist_at = std::time::Instant::now();
 
             let actual_dir = handle.output_folder();
             if actual_dir != dl_dir.as_path()
@@ -1531,19 +2113,20 @@ impl Manager {
                 };
 
                 if let Some(reason) = stop_reason {
-                    match reason {
-                        StopReason::UserCancel => {
-                            manager
+                    if reason == StopReason::UserCancel {
+                        manager
+                            .inner
+                            .torrent_engine
+                            .delete_by_id(&dl_id, false)
+                            .await;
+                    } else {
+                        if let Some(snap) = manager.inner.torrent_engine.snapshot(&dl_id) {
+                            let _ = manager
                                 .inner
-                                .torrent_engine
-                                .delete(&dl_id, torrent_id, false)
-                                .await;
+                                .db
+                                .update_download_uploaded_bytes(&dl_id, snap.uploaded_bytes);
                         }
-                        StopReason::UserPause
-                        | StopReason::SchedulePause
-                        | StopReason::Shutdown => {
-                            manager.inner.torrent_engine.pause(&handle).await;
-                        }
+                        manager.inner.torrent_engine.pause_by_id(&dl_id).await;
                     }
                     {
                         let mut rt = manager.lock_runtime();
@@ -1551,8 +2134,15 @@ impl Manager {
                     }
                     let next_state = match reason {
                         StopReason::UserCancel => DownloadState::Cancelled,
+                        StopReason::CompleteSeeding => DownloadState::Completed,
                         StopReason::SchedulePause => DownloadState::Queued,
-                        StopReason::Shutdown => DownloadState::Downloading,
+                        StopReason::Shutdown => {
+                            if completed_once {
+                                DownloadState::Seeding
+                            } else {
+                                DownloadState::Downloading
+                            }
+                        }
                         StopReason::UserPause => DownloadState::Paused,
                     };
                     let _ = manager
@@ -1564,8 +2154,15 @@ impl Manager {
                     return;
                 }
 
-                let stats = handle.stats();
-                if let Some(err_msg) = stats.error {
+                let Some(snap) = manager.inner.torrent_engine.snapshot(&dl_id) else {
+                    continue;
+                };
+
+                if let Some(err_msg) = snap.error {
+                    let _ = manager
+                        .inner
+                        .db
+                        .update_download_uploaded_bytes(&dl_id, snap.uploaded_bytes);
                     {
                         let mut rt = manager.lock_runtime();
                         rt.active.remove(&dl_id);
@@ -1580,67 +2177,192 @@ impl Manager {
                     return;
                 }
 
-                let resolved_name = handle.name();
-                if resolved_name.is_some() {
-                    last_name.clone_from(&resolved_name);
+                if snap.name.is_some() {
+                    last_name.clone_from(&snap.name);
                 }
-                let total = (stats.total_bytes > 0).then_some(stats.total_bytes);
-                let speed_bps = stats
-                    .live
-                    .as_ref()
-                    .map_or(0, |l| l.download_speed.as_bytes());
-                let live_peers = stats
-                    .live
-                    .as_ref()
-                    .map_or(0, |l| l.snapshot.peer_stats.live);
+                let total = (snap.total_bytes > 0).then_some(snap.total_bytes);
+                let total_uploaded = snap.uploaded_bytes;
 
-                if stats.finished {
-                    let final_queue_id = {
-                        let mut rt = manager.lock_runtime();
-                        rt.active
-                            .remove(&dl_id)
-                            .map_or(queue_id.clone(), |t| t.queue_id)
-                    };
-                    let _ = manager.inner.db.mark_download_finished(
-                        &dl_id,
-                        DownloadState::Completed,
-                        unix_now_secs(),
-                        None,
-                        last_name.as_deref(),
+                // Re-hashing guard: keep state as `Seeding` while librqbit initializes/re-hashes after resume or hot-restart.
+                if snap.is_initializing && completed_once {
+                    let _ = manager.inner.event_tx.send(CoreEvent::DownloadProgress {
+                        id: dl_id.clone(),
+                        bytes_done: snap.progress_bytes,
                         total,
-                        stats.progress_bytes,
-                        None,
-                        None,
-                    );
-                    manager.emit_download_updated(&dl_id);
-                    if let Some(ref name) = last_name {
-                        let (auto_unpack, delete_after) = {
-                            let rt = manager.lock_runtime();
-                            (
-                                rt.settings.auto_unpack,
-                                rt.settings.delete_archive_after_unpack,
-                            )
+                        speed_bps: 0.0,
+                        active_connections: snap.live_peers,
+                        status: DownloadState::Seeding,
+                        segments: build_torrent_segments(total, snap.progress_bytes),
+                        upload_speed_bps: snap.upload_speed_bps as f64,
+                        uploaded_bytes: total_uploaded,
+                    });
+                    continue;
+                }
+
+                if snap.finished {
+                    let (cur_policy, global_default) = {
+                        let policy = manager
+                            .inner
+                            .db
+                            .get_download(&dl_id)
+                            .ok()
+                            .flatten()
+                            .map_or(dl.torrent_seed_policy, |d| d.torrent_seed_policy);
+                        let global_def = manager.lock_runtime().settings.torrent_default_seed_ratio;
+                        (policy, global_def)
+                    };
+                    let target_ratio = resolve_effective_seed_ratio(cur_policy, global_default);
+                    let downloaded_basis = snap.total_bytes.max(snap.progress_bytes).max(1);
+                    let current_ratio = total_uploaded as f64 / downloaded_basis as f64;
+                    let ratio_met = target_ratio.is_some_and(|t| current_ratio >= t);
+
+                    if !completed_once {
+                        completed_once = true;
+                        let final_state = if ratio_met {
+                            DownloadState::Completed
+                        } else {
+                            DownloadState::Seeding
                         };
-                        if auto_unpack {
-                            let unpack_path = dl_dir.join(name);
-                            if unpack_path.is_file() {
-                                tokio::spawn(async move {
-                                    if let Err(err) =
-                                        unpack::unpack_archive(&unpack_path, delete_after).await
-                                    {
-                                        warn!(
-                                            path = %unpack_path.display(),
-                                            error = %err,
-                                            "auto-unpack failed"
-                                        );
-                                    }
-                                });
+
+                        let _ = manager
+                            .inner
+                            .db
+                            .update_download_uploaded_bytes(&dl_id, total_uploaded);
+                        let _ = manager.inner.db.mark_download_finished(
+                            &dl_id,
+                            final_state,
+                            unix_now_secs(),
+                            None,
+                            last_name.as_deref(),
+                            total,
+                            snap.progress_bytes,
+                            None,
+                            None,
+                        );
+                        last_persisted_uploaded = total_uploaded;
+                        last_uploaded_persist_at = std::time::Instant::now();
+
+                        let final_queue_id = if ratio_met {
+                            manager.inner.torrent_engine.pause_by_id(&dl_id).await;
+                            let mut rt = manager.lock_runtime();
+                            rt.active
+                                .remove(&dl_id)
+                                .map_or_else(|| queue_id.clone(), |t| t.queue_id)
+                        } else {
+                            let mut rt = manager.lock_runtime();
+                            if let Some(task) = rt.active.get_mut(&dl_id) {
+                                task.is_seeding = true;
+                                task.speed_bps = 0;
+                                task.queue_id.clone()
+                            } else {
+                                queue_id.clone()
+                            }
+                        };
+
+                        manager.emit_download_updated(&dl_id);
+                        if let Some(ref name) = last_name {
+                            let (auto_unpack, delete_after) = {
+                                let rt = manager.lock_runtime();
+                                (
+                                    rt.settings.auto_unpack,
+                                    rt.settings.delete_archive_after_unpack,
+                                )
+                            };
+                            if auto_unpack {
+                                let unpack_path = dl_dir.join(name);
+                                if unpack_path.is_file() {
+                                    tokio::spawn(async move {
+                                        if let Err(err) =
+                                            unpack::unpack_archive(&unpack_path, delete_after).await
+                                        {
+                                            warn!(
+                                                path = %unpack_path.display(),
+                                                error = %err,
+                                                "auto-unpack failed"
+                                            );
+                                        }
+                                    });
+                                }
                             }
                         }
+                        manager.check_queue_completed(&final_queue_id);
+                        manager.wake_scheduler();
+
+                        if ratio_met {
+                            return;
+                        }
+                        emitted_seeding = true;
+                    } else if ratio_met {
+                        let _ = manager
+                            .inner
+                            .db
+                            .update_download_uploaded_bytes(&dl_id, total_uploaded);
+                        manager.inner.torrent_engine.pause_by_id(&dl_id).await;
+                        {
+                            let mut rt = manager.lock_runtime();
+                            rt.active.remove(&dl_id);
+                        }
+                        let _ = manager.inner.db.update_download_status(
+                            &dl_id,
+                            DownloadState::Completed,
+                            None,
+                        );
+                        manager.emit_download_updated(&dl_id);
+                        manager.wake_scheduler();
+                        return;
+                    } else {
+                        {
+                            let mut rt = manager.lock_runtime();
+                            if let Some(task) = rt.active.get_mut(&dl_id) {
+                                task.is_seeding = true;
+                                task.speed_bps = 0;
+                            }
+                        }
+                        if !emitted_seeding {
+                            let _ = manager.inner.db.update_download_status(
+                                &dl_id,
+                                DownloadState::Seeding,
+                                None,
+                            );
+                            manager.emit_download_updated(&dl_id);
+                            manager.wake_scheduler();
+                            emitted_seeding = true;
+                        }
                     }
-                    manager.check_queue_completed(&final_queue_id);
-                    manager.wake_scheduler();
-                    return;
+
+                    if total_uploaded.saturating_sub(last_persisted_uploaded) >= 64 * 1024
+                        || (total_uploaded != last_persisted_uploaded
+                            && last_uploaded_persist_at.elapsed() >= Duration::from_secs(2))
+                    {
+                        let _ = manager
+                            .inner
+                            .db
+                            .update_download_uploaded_bytes(&dl_id, total_uploaded);
+                        last_persisted_uploaded = total_uploaded;
+                        last_uploaded_persist_at = std::time::Instant::now();
+                    }
+
+                    let _ = manager.inner.event_tx.send(CoreEvent::DownloadProgress {
+                        id: dl_id.clone(),
+                        bytes_done: snap.progress_bytes,
+                        total,
+                        speed_bps: 0.0,
+                        active_connections: snap.live_peers,
+                        status: DownloadState::Seeding,
+                        segments: build_torrent_segments(total, snap.progress_bytes),
+                        upload_speed_bps: snap.upload_speed_bps as f64,
+                        uploaded_bytes: total_uploaded,
+                    });
+                    continue;
+                }
+
+                emitted_seeding = false;
+                {
+                    let mut rt = manager.lock_runtime();
+                    if let Some(task) = rt.active.get_mut(&dl_id) {
+                        task.is_seeding = false;
+                        task.speed_bps = snap.download_speed_bps;
+                    }
                 }
 
                 let state = if total.is_some() {
@@ -1660,54 +2382,33 @@ impl Manager {
                     None,
                     last_name.as_deref(),
                     total,
-                    stats.progress_bytes,
+                    snap.progress_bytes,
                     state,
                     detected_cat,
                 );
 
-                // Represent torrent progress as a clean 12-block segment strip in the UI.
-                let segments = if let Some(total_b) = total {
-                    let seg_count: u64 = 12;
-                    let chunk = (total_b / seg_count).max(1);
-                    let filled = stats.progress_bytes;
-                    (0..seg_count)
-                        .map(|i| {
-                            let start = i * chunk;
-                            let end = if i + 1 == seg_count {
-                                total_b
-                            } else {
-                                ((i + 1) * chunk).min(total_b)
-                            };
-                            let seg_len = end.saturating_sub(start);
-                            let done = filled.saturating_sub(start).min(seg_len);
-                            let seg_state = if done >= seg_len && seg_len > 0 {
-                                "completed"
-                            } else if done > 0 {
-                                "active"
-                            } else {
-                                "pending"
-                            };
-                            SegmentSnapshot {
-                                id: i as usize,
-                                start,
-                                end: Some(end),
-                                bytes_done: done,
-                                state: seg_state.to_owned(),
-                            }
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
+                if total_uploaded.saturating_sub(last_persisted_uploaded) >= 64 * 1024
+                    || (total_uploaded != last_persisted_uploaded
+                        && last_uploaded_persist_at.elapsed() >= Duration::from_secs(2))
+                {
+                    let _ = manager
+                        .inner
+                        .db
+                        .update_download_uploaded_bytes(&dl_id, total_uploaded);
+                    last_persisted_uploaded = total_uploaded;
+                    last_uploaded_persist_at = std::time::Instant::now();
+                }
 
                 let _ = manager.inner.event_tx.send(CoreEvent::DownloadProgress {
                     id: dl_id.clone(),
-                    bytes_done: stats.progress_bytes,
+                    bytes_done: snap.progress_bytes,
                     total,
-                    speed_bps: speed_bps as f64,
-                    active_connections: live_peers as usize,
+                    speed_bps: snap.download_speed_bps as f64,
+                    active_connections: snap.live_peers,
                     status: state,
-                    segments,
+                    segments: build_torrent_segments(total, snap.progress_bytes),
+                    upload_speed_bps: snap.upload_speed_bps as f64,
+                    uploaded_bytes: total_uploaded,
                 });
             }
         });
@@ -1750,6 +2451,8 @@ impl Manager {
                     queue_id: queue.id.clone(),
                     controller: TaskControl::Ytdlp(Arc::clone(&stop_notify)),
                     stop_reason: None,
+                    is_seeding: false,
+                    speed_bps: 0,
                 },
             );
         }
@@ -1768,12 +2471,8 @@ impl Manager {
         let queue_cap = queue.speed_limit;
 
         // Compute effective rate cap for yt-dlp (--limit-rate takes bytes/sec).
-        let rate_cap = match (effective_global_cap, queue_cap) {
-            (0, 0) => 0,
-            (g, 0) => g,
-            (0, q) => q,
-            (g, q) => g.min(q),
-        };
+        let rate_cap =
+            min_nonzero_caps(&[effective_global_cap, queue_cap, dl.speed_limit.unwrap_or(0)]);
 
         info!(
             id = %dl_id,
@@ -1905,6 +2604,13 @@ impl Manager {
                                             DownloadState::Downloading,
                                             None,
                                         );
+                                        {
+                                            let mut rt = manager.lock_runtime();
+                                            if let Some(task) = rt.active.get_mut(&dl_id) {
+                                                task.speed_bps =
+                                                    prog.speed_bps.max(0.0) as u64;
+                                            }
+                                        }
                                         let _ = manager.inner.event_tx.send(
                                             CoreEvent::DownloadProgress {
                                                 id: dl_id.clone(),
@@ -1914,6 +2620,8 @@ impl Manager {
                                                 active_connections: 1,
                                                 status: DownloadState::Downloading,
                                                 segments: Vec::new(),
+                                                upload_speed_bps: 0.0,
+                                                uploaded_bytes: 0,
                                             },
                                         );
                                     }
@@ -2072,7 +2780,7 @@ impl Manager {
             extra_headers,
             ephemeral_headers,
             user_agent: dl.user_agent.clone(),
-            speed_limit: None,
+            speed_limit: dl.speed_limit,
             queue_limiter: Some(queue_limiter),
             max_connections: Some(max_connections),
             mirror_urls: dl.mirror_urls.clone(),
@@ -2109,6 +2817,8 @@ impl Manager {
                     queue_id: queue.id.clone(),
                     controller,
                     stop_reason: None,
+                    is_seeding: false,
+                    speed_bps: 0,
                 },
             );
         }
@@ -2174,6 +2884,13 @@ impl Manager {
                         })
                         .collect();
 
+                    {
+                        let mut rt = progress_manager.lock_runtime();
+                        if let Some(task) = rt.active.get_mut(&progress_id) {
+                            task.speed_bps = ev.speed_bps.max(0.0) as u64;
+                        }
+                    }
+
                     let _ = progress_manager
                         .inner
                         .event_tx
@@ -2185,6 +2902,8 @@ impl Manager {
                             active_connections: ev.active_connections(),
                             status: state,
                             segments,
+                            upload_speed_bps: 0.0,
+                            uploaded_bytes: 0,
                         });
                 }
             });
@@ -2383,4 +3102,42 @@ fn remove_partial_files(dir: &Path, filename: &str) {
     let sidecar = sidecar_path(&part);
     let _ = std::fs::remove_file(&part);
     let _ = std::fs::remove_file(&sidecar);
+}
+
+fn min_nonzero_caps(caps: &[u64]) -> u64 {
+    caps.iter().copied().filter(|&c| c > 0).min().unwrap_or(0)
+}
+
+fn build_torrent_segments(total: Option<u64>, progress_bytes: u64) -> Vec<SegmentSnapshot> {
+    let Some(total_b) = total else {
+        return Vec::new();
+    };
+    let seg_count: u64 = 12;
+    let chunk = (total_b / seg_count).max(1);
+    (0..seg_count)
+        .map(|i| {
+            let start = i * chunk;
+            let end = if i + 1 == seg_count {
+                total_b
+            } else {
+                ((i + 1) * chunk).min(total_b)
+            };
+            let seg_len = end.saturating_sub(start);
+            let done = progress_bytes.saturating_sub(start).min(seg_len);
+            let seg_state = if done >= seg_len && seg_len > 0 {
+                "completed"
+            } else if done > 0 {
+                "active"
+            } else {
+                "pending"
+            };
+            SegmentSnapshot {
+                id: i as usize,
+                start,
+                end: Some(end),
+                bytes_done: done,
+                state: seg_state.to_owned(),
+            }
+        })
+        .collect()
 }

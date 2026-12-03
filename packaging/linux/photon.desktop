@@ -2,11 +2,11 @@
 Type=Application
 Name=Photon
 GenericName=Download Manager
-Comment=Multi-connection HTTP(S) download manager
+Comment=Multi-connection HTTP(S) and BitTorrent download manager
 Exec=photon-app %U
 Icon=photon
 Terminal=false
 Categories=Network;FileTransfer;
 StartupWMClass=photon-app
 StartupNotify=true
-Keywords=download;http;https;manager;queue;
+Keywords=download;http;https;bittorrent;torrent;manager;queue;

@@ -23,6 +23,12 @@ pub struct ProgressSnapshot {
     pub status: DownloadState,
     /// Per-segment progress snapshots.
     pub segments: Vec<SegmentSnapshot>,
+    /// Smoothed upload speed in bytes per second (populated for BitTorrent).
+    #[serde(default)]
+    pub upload_speed_bps: f64,
+    /// Cumulative uploaded bytes (populated for BitTorrent).
+    #[serde(default)]
+    pub uploaded_bytes: u64,
 }
 
 /// Batched payload emitted to the frontend at most ~10 times per second.
@@ -68,6 +74,8 @@ impl EventBatcher {
                 active_connections,
                 status,
                 segments,
+                upload_speed_bps,
+                uploaded_bytes,
             } => {
                 self.progress_by_id.insert(
                     id.clone(),
@@ -79,6 +87,8 @@ impl EventBatcher {
                         active_connections,
                         status,
                         segments,
+                        upload_speed_bps,
+                        uploaded_bytes,
                     },
                 );
             }
@@ -92,7 +102,7 @@ impl EventBatcher {
             CoreEvent::DownloadUpdated { download } => {
                 if !matches!(
                     download.status,
-                    DownloadState::Downloading | DownloadState::Probing
+                    DownloadState::Downloading | DownloadState::Probing | DownloadState::Seeding
                 ) {
                     self.progress_by_id.remove(&download.id);
                 }
@@ -152,6 +162,8 @@ mod tests {
             active_connections: 2,
             status: DownloadState::Downloading,
             segments: Vec::new(),
+            upload_speed_bps: 0.0,
+            uploaded_bytes: 0,
         });
         batcher.push(CoreEvent::DownloadProgress {
             id: "a".to_owned(),
@@ -167,6 +179,8 @@ mod tests {
                 bytes_done: 400,
                 state: "active".to_owned(),
             }],
+            upload_speed_bps: 256.0,
+            uploaded_bytes: 2048,
         });
         batcher.push(CoreEvent::DownloadRemoved { id: "b".to_owned() });
         batcher.push(CoreEvent::FocusRequested);
@@ -176,6 +190,8 @@ mod tests {
         assert_eq!(batch.progress[0].id, "a");
         assert_eq!(batch.progress[0].bytes_done, 400);
         assert_eq!(batch.progress[0].segments.len(), 1);
+        assert_eq!(batch.progress[0].upload_speed_bps, 256.0);
+        assert_eq!(batch.progress[0].uploaded_bytes, 2048);
         assert_eq!(batch.events.len(), 1);
         assert!(!batch.resync);
         assert!(batcher.take_batch().is_none());
@@ -183,7 +199,7 @@ mod tests {
 
     #[test]
     fn batcher_drops_stale_progress_when_download_completes_or_is_removed() {
-        use photon_core::{Category, DownloadRecord};
+        use photon_core::{Category, DownloadRecord, SeedRatioPolicy};
         use std::path::PathBuf;
 
         let mut batcher = EventBatcher::new();
@@ -195,6 +211,8 @@ mod tests {
             active_connections: 4,
             status: DownloadState::Downloading,
             segments: Vec::new(),
+            upload_speed_bps: 0.0,
+            uploaded_bytes: 0,
         });
         batcher.push(CoreEvent::DownloadProgress {
             id: "dl-2".to_owned(),
@@ -204,6 +222,8 @@ mod tests {
             active_connections: 2,
             status: DownloadState::Downloading,
             segments: Vec::new(),
+            upload_speed_bps: 0.0,
+            uploaded_bytes: 0,
         });
 
         batcher.push(CoreEvent::DownloadUpdated {
@@ -233,6 +253,11 @@ mod tests {
                 file_missing: false,
                 mirror_urls: Vec::new(),
                 ytdlp_format: None,
+                torrent_only_files: None,
+                torrent_upload_limit: None,
+                torrent_seed_policy: SeedRatioPolicy::Default,
+                uploaded_bytes: 0,
+                speed_limit: None,
             },
         });
         batcher.push(CoreEvent::DownloadRemoved {
@@ -244,5 +269,82 @@ mod tests {
         assert!(batch.progress.is_empty());
         assert_eq!(batch.events.len(), 2);
         assert!(batch.resync);
+    }
+
+    #[test]
+    fn batcher_preserves_seeding_progress_and_forwards_routing_rule_events() {
+        use photon_core::{Category, DownloadRecord, RoutingRule, SeedRatioPolicy};
+        use std::path::PathBuf;
+
+        let mut batcher = EventBatcher::new();
+        batcher.push(CoreEvent::DownloadProgress {
+            id: "tor-1".to_owned(),
+            bytes_done: 1000,
+            total: Some(1000),
+            speed_bps: 0.0,
+            active_connections: 3,
+            status: DownloadState::Seeding,
+            segments: Vec::new(),
+            upload_speed_bps: 1024.0,
+            uploaded_bytes: 5120,
+        });
+        batcher.push(CoreEvent::DownloadUpdated {
+            download: DownloadRecord {
+                id: "tor-1".to_owned(),
+                url: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567".to_owned(),
+                final_url: None,
+                filename: Some("ubuntu.iso".to_owned()),
+                dir: PathBuf::from("/tmp"),
+                size: Some(1000),
+                bytes_done: 1000,
+                status: DownloadState::Seeding,
+                error: None,
+                created_at: 1,
+                finished_at: Some(2),
+                queue_id: "default".to_owned(),
+                category: Category::Other,
+                referrer: None,
+                cookies_ref: None,
+                had_cookies: false,
+                headers: Vec::new(),
+                user_agent: None,
+                checksum_expected: None,
+                checksum_actual: None,
+                priority: 0,
+                position: 0,
+                file_missing: false,
+                mirror_urls: Vec::new(),
+                ytdlp_format: None,
+                torrent_only_files: None,
+                torrent_upload_limit: Some(100_000),
+                torrent_seed_policy: SeedRatioPolicy::Ratio { value: 2.0 },
+                uploaded_bytes: 5120,
+                speed_limit: None,
+            },
+        });
+        batcher.push(CoreEvent::RoutingRuleUpdated {
+            rule: RoutingRule {
+                id: "rule-1".to_owned(),
+                name: "ISOs".to_owned(),
+                enabled: true,
+                priority: 10,
+                domain_pattern: None,
+                filename_pattern: Some("*.iso".to_owned()),
+                target_dir: Some(PathBuf::from("/tmp/isos")),
+                target_queue_id: None,
+                speed_limit_bps: None,
+                created_at: 100,
+            },
+        });
+        batcher.push(CoreEvent::RoutingRuleRemoved {
+            id: "rule-2".to_owned(),
+        });
+
+        let batch = batcher.take_batch().expect("batch");
+        assert_eq!(batch.progress.len(), 1);
+        assert_eq!(batch.progress[0].status, DownloadState::Seeding);
+        assert_eq!(batch.progress[0].upload_speed_bps, 1024.0);
+        assert_eq!(batch.progress[0].uploaded_bytes, 5120);
+        assert_eq!(batch.events.len(), 3);
     }
 }
