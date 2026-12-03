@@ -37,14 +37,14 @@
     <main>
       <section class="hero container">
         <div class="hero-copy">
-          <p class="kicker">v0.3.0 · Native Linux · Rust + Tauri</p>
+          <p class="kicker">v0.4.0 · Linux & Windows · Rust + Tauri</p>
           <h1>Downloads, engineered.</h1>
           <p class="lead">
             Multi-mirror HTTP racing, unified BitTorrent with 1-click video streaming,
             native yt-dlp media probing, and automatic bandwidth yield when you game or hop on a call.
           </p>
           <div class="hero-actions">
-            <a href="#install" class="btn btn-primary">Install on Linux</a>
+            <a href="#install" class="btn btn-primary">Download Photon</a>
             <a href="https://github.com/imalharr/photon-dm" target="_blank" rel="noreferrer" class="btn">View source</a>
           </div>
         </div>
@@ -140,15 +140,108 @@
         </div>
       </section>
 
+      <section class="section container" id="why-photon">
+        <div class="section-head">
+          <h2>Why Photon?</h2>
+          <p>Built for people who want native speed without giving up a real interface.</p>
+        </div>
+
+        <div class="compare-grid">
+          <div class="compare-card compare-photon">
+            <div class="compare-tag mono">PHOTON</div>
+            <h3>Native Rust + Tauri</h3>
+            <ul>
+              <li>Low RAM footprint, instant startup</li>
+              <li>16-lane HTTP + multi-mirror racing</li>
+              <li>Built-in BitTorrent, 1-click mpv streaming, yt-dlp</li>
+              <li>Auto-yields bandwidth during games & calls</li>
+            </ul>
+          </div>
+          <div class="compare-card">
+            <div class="compare-tag mono">ELECTRON WRAPPERS</div>
+            <h3>Heavy Chromium shells</h3>
+            <ul>
+              <li>300–600 MB RAM idle just to sit in your tray</li>
+              <li>Sluggish startup and janky scroll performance</li>
+              <li>Bolted-on plugins for torrents or media</li>
+              <li>No OS-aware gaming/call bandwidth yield</li>
+            </ul>
+          </div>
+          <div class="compare-card">
+            <div class="compare-tag mono">CLI-ONLY TOOLS</div>
+            <h3>aria2 / curl / yt-dlp solo</h3>
+            <ul>
+              <li>Fast, but scattered across 4 separate tools</li>
+              <li>Manual flags, scripts, and terminal tabs</li>
+              <li>No unified ledger, live speed curve, or queue UI</li>
+              <li>No browser extension interception out of the box</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <section class="section container" id="live-demos">
+        <div class="section-head">
+          <h2>See the engine react in real time.</h2>
+          <p>Try the two features people switch to Photon for.</p>
+        </div>
+
+        <div class="demo-grid">
+          <div class="demo-card">
+            <div class="demo-head">
+              <div>
+                <div class="compare-tag mono">AUTO-YIELD</div>
+                <h3>Gaming & call bandwidth yield</h3>
+              </div>
+              <button type="button" class="btn btn-sm" id="demo-yield-btn">
+                Simulate game launch (cs2)
+              </button>
+            </div>
+            <div class="demo-metrics mono">
+              <span id="demo-yield-speed" class="demo-speed">94.2 MiB/s</span>
+              <span id="demo-yield-badge" class="demo-badge">FULL SPEED · PING 14ms</span>
+            </div>
+            <div class="demo-bar-track">
+              <div id="demo-yield-bar" class="demo-bar-fill" style="transform: scaleX(0.94)"></div>
+            </div>
+            <p class="demo-caption" id="demo-yield-caption">
+              Running uncapped. Launch a game or voice call and Photon throttles automatically without overwriting your saved cap.
+            </p>
+          </div>
+
+          <div class="demo-card">
+            <div class="demo-head">
+              <div>
+                <div class="compare-tag mono">1-CLICK STREAM</div>
+                <h3>Sequential torrent streaming</h3>
+              </div>
+              <button type="button" class="btn btn-sm" id="demo-stream-btn">
+                Stream in mpv
+              </button>
+            </div>
+            <div class="demo-metrics mono">
+              <span id="demo-stream-status" class="demo-speed">48 peers · 18%</span>
+              <span id="demo-stream-badge" class="demo-badge">READY</span>
+            </div>
+            <div class="demo-pieces" id="demo-stream-pieces" aria-hidden="true"></div>
+            <p class="demo-caption" id="demo-stream-caption">
+              Prioritizes sequential pieces over a loopback HTTP Range server so video torrents play in mpv or VLC before finishing.
+            </p>
+          </div>
+        </div>
+      </section>
+
       <section id="install" class="section container">
         <div class="section-head">
-          <h2>Install on Linux</h2>
-          <p>Native packages for Arch Linux, or build from source in minutes.</p>
+          <h2>Install Photon</h2>
+          <p>Native packages for Linux and Windows, or build from source in minutes.</p>
         </div>
 
         <div class="install-box">
           <div class="install-tabs" role="tablist">
             <button type="button" class="install-tab active" data-install="arch">Arch / CachyOS</button>
+            <button type="button" class="install-tab" data-install="linux-pkg">AppImage / .deb / .rpm</button>
+            <button type="button" class="install-tab" data-install="windows">Windows (.exe / .msi)</button>
             <button type="button" class="install-tab" data-install="source">Build from source</button>
           </div>
           <div class="install-cmd-row">

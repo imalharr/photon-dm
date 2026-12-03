@@ -364,6 +364,165 @@ a {
   line-height: 1.5;
 }
 
+/* Why Photon comparison strip */
+.compare-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+}
+
+.compare-card {
+  padding: 24px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+}
+
+.compare-photon {
+  border-color: var(--accent);
+  background: linear-gradient(180deg, rgba(232, 93, 63, 0.08) 0%, var(--bg-surface) 100%);
+}
+
+.compare-tag {
+  font-size: 11.5px;
+  color: var(--accent);
+  margin-bottom: 8px;
+  letter-spacing: 0.06em;
+}
+
+.compare-card h3 {
+  margin: 0 0 12px;
+  font-size: 16px;
+  font-weight: 500;
+}
+
+.compare-card ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+/* Interactive live demos */
+.demo-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 18px;
+}
+
+.demo-card {
+  padding: 24px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.demo-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.demo-head h3 {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 500;
+}
+
+.btn-sm {
+  height: 32px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  flex-shrink: 0;
+}
+
+.demo-metrics {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.demo-speed {
+  font-size: 20px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.demo-badge {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-secondary);
+}
+
+.demo-badge.warn {
+  border-color: #e5a93c;
+  color: #e5a93c;
+  background: rgba(229, 169, 60, 0.12);
+}
+
+.demo-badge.ok {
+  border-color: #46b87d;
+  color: #46b87d;
+  background: rgba(70, 184, 125, 0.12);
+}
+
+.demo-bar-track {
+  height: 10px;
+  border-radius: 4px;
+  background: var(--bg-elevated);
+  overflow: hidden;
+}
+
+.demo-bar-fill {
+  height: 100%;
+  width: 100%;
+  background: var(--accent);
+  transform-origin: left center;
+  transition: transform 280ms var(--ease-out), background-color 200ms var(--ease-out);
+}
+
+.demo-bar-fill.warn {
+  background: #e5a93c;
+}
+
+.demo-pieces {
+  display: grid;
+  grid-template-columns: repeat(20, 1fr);
+  gap: 4px;
+  height: 18px;
+}
+
+.demo-piece {
+  border-radius: 2px;
+  background: var(--bg-elevated);
+  transition: background-color 180ms var(--ease-out);
+}
+
+.demo-piece.done {
+  background: var(--accent);
+}
+
+.demo-piece.head {
+  background: #46b87d;
+}
+
+.demo-caption {
+  margin: 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+
 /* Install */
 .install-box {
   border: 1px solid var(--border-strong);
@@ -443,7 +602,9 @@ a {
   .specs-grid {
     grid-template-columns: repeat(2, 1fr);
   }
-  .feature-grid {
+  .feature-grid,
+  .compare-grid,
+  .demo-grid {
     grid-template-columns: 1fr;
   }
 }
