@@ -1,0 +1,23 @@
+{
+  "name": "photon-launch-video",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "remotion studio src/index.ts",
+    "render:16x9": "remotion render src/index.ts PhotonLaunch16x9 out/photon-launch-16x9.mp4 --codec=h264 --crf=18",
+    "render:9x16": "remotion render src/index.ts PhotonLaunch9x16 out/photon-launch-9x16.mp4 --codec=h264 --crf=18",
+    "render:all": "npm run render:16x9 && npm run render:9x16"
+  },
+  "dependencies": {
+    "@fontsource/space-mono": "^5.3.0",
+    "@fontsource/syne": "^5.3.0",
+    "@remotion/cli": "^4.0.290",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "remotion": "^4.0.290"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "typescript": "^5.8.2"
+  }
+}

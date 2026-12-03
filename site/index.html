@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Photon — Downloads, engineered.</title>
+    <meta
+      name="description"
+      content="A native Linux download manager built in Rust. Multi-mirror HTTP racing, unified BitTorrent with 1-click video streaming, yt-dlp media probing, and automatic gaming/call bandwidth yield."
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <header class="nav">
+      <div class="container nav-inner">
+        <a href="#" class="brand">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2 12h7l5-6h8M9 12h13M9 12l5 6h8" />
+          </svg>
+          <span>Photon</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="#features">Features</a>
+          <a href="#install">Install</a>
+          <a href="https://github.com/imalharr/photon-dm/releases" target="_blank" rel="noreferrer">Changelog</a>
+          <a href="https://github.com/imalharr/photon-dm" target="_blank" rel="noreferrer" class="nav-cta">GitHub</a>
+        </nav>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero container">
+        <div class="hero-copy">
+          <p class="kicker">v0.3.0 · Native Linux · Rust + Tauri</p>
+          <h1>Downloads, engineered.</h1>
+          <p class="lead">
+            Multi-mirror HTTP racing, unified BitTorrent with 1-click video streaming,
+            native yt-dlp media probing, and automatic bandwidth yield when you game or hop on a call.
+          </p>
+          <div class="hero-actions">
+            <a href="#install" class="btn btn-primary">Install on Linux</a>
+            <a href="https://github.com/imalharr/photon-dm" target="_blank" rel="noreferrer" class="btn">View source</a>
+          </div>
+        </div>
+
+        <div class="video-frame">
+          <video
+            id="launch-video"
+            controls
+            playsinline
+            preload="metadata"
+            poster="/screenshots/downloads.png"
+          >
+            <source src="/photon-launch-16x9.mp4" type="video/mp4" />
+          </video>
+        </div>
+      </section>
+
+      <section class="specs-strip">
+        <div class="container specs-grid">
+          <div class="spec-item">
+            <span class="spec-val mono">16-lane</span>
+            <span class="spec-label">Segmented HTTP + mirror racing</span>
+          </div>
+          <div class="spec-item">
+            <span class="spec-val mono">librqbit</span>
+            <span class="spec-label">Unified BitTorrent + sequential stream</span>
+          </div>
+          <div class="spec-item">
+            <span class="spec-val mono">Auto-yield</span>
+            <span class="spec-label">Throttles during games & voice calls</span>
+          </div>
+          <div class="spec-item">
+            <span class="spec-val mono">Zero bloat</span>
+            <span class="spec-label">Rust core, SQLite state, local-first</span>
+          </div>
+        </div>
+      </section>
+
+      <section id="features" class="section container">
+        <div class="section-head">
+          <h2>Built like an instrument, not a cluttered utility.</h2>
+          <p>Every panel is keyboard-first, instant-saving, and designed for high-throughput Linux desktops.</p>
+        </div>
+
+        <div class="showcase-tabs" role="tablist" aria-label="Product screens">
+          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-screen="downloads">
+            Unified ledger
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="add">
+            HTTP, Torrents & yt-dlp
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="queues">
+            Smart queues
+          </button>
+          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="settings">
+            Bandwidth yield & settings
+          </button>
+        </div>
+
+        <div class="showcase-stage" id="showcase-stage">
+          <img
+            id="showcase-img"
+            src="/screenshots/downloads.png"
+            alt="Photon unified downloads ledger with live telemetry console"
+          />
+        </div>
+
+        <div class="feature-grid">
+          <article class="feature-card">
+            <h3>Multi-mirror racing</h3>
+            <p>Attach alternate mirror URLs and let Photon's EMA throughput scorer race segments across mirrors with automatic failover.</p>
+          </article>
+          <article class="feature-card">
+            <h3>1-click torrent streaming</h3>
+            <p>Sequential piece prioritization over a local HTTP Range server launches mpv or VLC directly while a video torrent is still downloading.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Gaming & call bandwidth yield</h3>
+            <p>Detects active games (including Proton/Wine) and mic-active voice calls on Linux, applying an ephemeral speed cap that restores automatically.</p>
+          </article>
+          <article class="feature-card">
+            <h3>yt-dlp format probing</h3>
+            <p>Paste any supported media URL to probe video/audio qualities and stream structured progress directly into the unified ledger.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Scheduled queues & auto-unpack</h3>
+            <p>Schedule overnight bulk queues with human speed presets and automatically extract completed .zip, .tar.*, .7z, and .rar archives.</p>
+          </article>
+          <article class="feature-card">
+            <h3>Browser extension</h3>
+            <p>Intercepts downloads, magnets, and .torrent files from Firefox and Chromium via a lightweight native messaging host.</p>
+          </article>
+        </div>
+      </section>
+
+      <section id="install" class="section container">
+        <div class="section-head">
+          <h2>Install on Linux</h2>
+          <p>Native packages for Arch Linux, or build from source in minutes.</p>
+        </div>
+
+        <div class="install-box">
+          <div class="install-tabs" role="tablist">
+            <button type="button" class="install-tab active" data-install="arch">Arch / CachyOS</button>
+            <button type="button" class="install-tab" data-install="source">Build from source</button>
+          </div>
+          <div class="install-cmd-row">
+            <pre><code id="install-code" class="mono">git clone https://github.com/imalharr/photon-dm.git && cd photon-dm/packaging/arch && makepkg -si</code></pre>
+            <button type="button" class="btn btn-copy" id="copy-install-btn">Copy</button>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="container footer-inner">
+        <span>Photon · <a href="https://imalharr.dev" target="_blank" rel="noreferrer">imalharr.dev</a></span>
+        <div class="footer-links">
+          <a href="https://github.com/imalharr/photon-dm" target="_blank" rel="noreferrer">GitHub</a>
+          <a href="https://github.com/imalharr/photon-dm/releases" target="_blank" rel="noreferrer">Releases</a>
+        </div>
+      </div>
+    </footer>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

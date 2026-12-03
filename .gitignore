@@ -29,3 +29,8 @@ extension/dist
 extension/*.pem
 extension/*.key
 *.pem
+
+site/node_modules/
+site/dist/
+site/.vercel/
+video/node_modules/
