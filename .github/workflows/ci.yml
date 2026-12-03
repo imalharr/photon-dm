@@ -77,3 +77,38 @@ jobs:
 
       - name: Validate packaging and workflows
         run: ./scripts/validate-packaging.sh --check-cargo
+
+  check-windows:
+    name: Verify Windows Workspace Build & Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build desktop frontend
+        working-directory: photon-app
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Clippy on Windows
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace tests on Windows
+        shell: pwsh
+        run: cargo test --workspace

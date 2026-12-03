@@ -65,18 +65,25 @@ impl ActivityDetector for SystemActivityDetector {
 const GAME_PROCESS_NAMES: &[&str] = &[
     "gamescope",
     "cs2",
+    "cs2.exe",
     "dota2",
+    "dota2.exe",
     "hl2_linux",
     "factorio",
+    "factorio.exe",
     "valheim.x86_64",
+    "valheim.exe",
     "cyberpunk2077.exe",
     "eldenring.exe",
     "bg3.exe",
     "bg3_dx11.exe",
     "overwatch.exe",
     "valorant.exe",
+    "valorant-win64-shipping.exe",
     "rocketleague.exe",
     "apex_legends",
+    "r5apex.exe",
+    "fortniteclient-win64-shipping.exe",
     "wine64-preloader",
     "wine-preloader",
     "reaper",
@@ -85,23 +92,33 @@ const GAME_PROCESS_NAMES: &[&str] = &[
 /// Known dedicated voice/video call apps that indicate an active call when running.
 const DEDICATED_CALL_PROCESS_NAMES: &[&str] = &[
     "zoom",
+    "zoom.exe",
     "zoom.real",
     "mumble",
+    "mumble.exe",
     "ts3client_linux",
     "ts3client_linux_amd64",
+    "ts3client_win64.exe",
     "teams-for-linux",
+    "ms-teams.exe",
+    "teams.exe",
     "jitsi-meet",
     "webex",
+    "webex.exe",
 ];
 
 /// Always-on chat apps that only trigger yield when an audio capture stream (microphone) is active.
 const MIC_GATED_CALL_PROCESS_NAMES: &[&str] = &[
     "discord",
+    "discord.exe",
     "vesktop",
+    "vesktop.exe",
     "webcord",
     "armcord",
     "slack",
+    "slack.exe",
     "element-desktop",
+    "element.exe",
     "skypeforlinux",
 ];
 
@@ -282,11 +299,76 @@ fn is_linux_mic_capture_active() -> bool {
     false
 }
 
+/// Parses `tasklist /FO CSV /NH` output into `(image_name, image_name)` entries.
+#[must_use]
+pub fn parse_windows_tasklist_csv(output: &str) -> Vec<(String, String)> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('"') {
+                return None;
+            }
+            let end_quote = trimmed[1..].find('"')?;
+            let image = trimmed[1..1 + end_quote].trim();
+            if image.is_empty() {
+                None
+            } else {
+                Some((image.to_owned(), image.to_owned()))
+            }
+        })
+        .collect()
+}
+
 #[cfg(target_os = "windows")]
-fn detect_system_activity(_custom_processes: &[String]) -> Option<YieldTrigger> {
-    // TODO(windows): Query active processes via CreateToolhelp32Snapshot and fullscreen/DND state
-    // via SHQueryUserNotificationState, then delegate to `match_process_entries`.
-    None
+fn detect_system_activity(custom_processes: &[String]) -> Option<YieldTrigger> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let output = Command::new("tasklist")
+        .args(["/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let entries = parse_windows_tasklist_csv(&stdout);
+    let mic_active = has_active_windows_mic_session();
+    match_process_entries(&entries, custom_processes, mic_active)
+}
+
+#[cfg(target_os = "windows")]
+fn has_active_windows_mic_session() -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let Ok(output) = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged",
+            "/s",
+            "/v",
+            "LastUsedTimeStop",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    stdout.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("LastUsedTimeStop") && trimmed.ends_with("0x0")
+    })
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -336,5 +418,25 @@ mod tests {
         let call = match_process_entries(&entries, &[], false).expect("zoom");
         assert_eq!(call.kind, YieldTriggerKind::VoiceCall);
         assert_eq!(call.process_name, "zoom");
+    }
+
+    #[test]
+    fn parses_windows_tasklist_csv_and_matches_win32_processes() {
+        let csv = "\"System Idle Process\",\"0\",\"Services\",\"0\",\"8 K\"\r\n\
+                   \"Discord.exe\",\"4120\",\"Console\",\"1\",\"180,000 K\"\r\n\
+                   \"cs2.exe\",\"8812\",\"Console\",\"1\",\"2,450,000 K\"\r\n";
+        let entries = parse_windows_tasklist_csv(csv);
+        assert_eq!(entries.len(), 3);
+        let trigger = match_process_entries(&entries, &[], false).expect("cs2.exe game trigger");
+        assert_eq!(trigger.kind, YieldTriggerKind::Game);
+        assert_eq!(trigger.process_name, "cs2.exe");
+
+        let call_only = parse_windows_tasklist_csv(
+            "\"Discord.exe\",\"4120\",\"Console\",\"1\",\"180,000 K\"\r\n",
+        );
+        assert!(match_process_entries(&call_only, &[], false).is_none());
+        let mic_trigger = match_process_entries(&call_only, &[], true).expect("discord mic");
+        assert_eq!(mic_trigger.kind, YieldTriggerKind::VoiceCall);
+        assert_eq!(mic_trigger.process_name, "Discord.exe");
     }
 }

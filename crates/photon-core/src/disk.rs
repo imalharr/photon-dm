@@ -62,8 +62,57 @@ pub fn check_disk_space(path: &Path) -> Result<DiskSpaceInfo, String> {
     })
 }
 
-/// Queries free and total bytes for the filesystem hosting `path` (non-Unix fallback).
-#[cfg(not(unix))]
+/// Queries free and total bytes for the filesystem hosting `path` on Windows via `GetDiskFreeSpaceExW`.
+#[cfg(windows)]
+pub fn check_disk_space(path: &Path) -> Result<DiskSpaceInfo, String> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let existing = nearest_existing_ancestor(path);
+    let wide: Vec<u16> = existing
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut available_bytes: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free_bytes: u64 = 0;
+
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &raw mut available_bytes,
+            &raw mut total_bytes,
+            &raw mut total_free_bytes,
+        )
+    };
+    if ok == 0 {
+        return Err(format!(
+            "GetDiskFreeSpaceExW failed for '{}': {}",
+            existing.display(),
+            std::io::Error::last_os_error()
+        ));
+    }
+
+    Ok(DiskSpaceInfo {
+        checked_path: existing,
+        available_bytes,
+        total_bytes,
+    })
+}
+
+/// Queries free and total bytes for the filesystem hosting `path` (fallback).
+#[cfg(not(any(unix, windows)))]
 pub fn check_disk_space(path: &Path) -> Result<DiskSpaceInfo, String> {
     let existing = nearest_existing_ancestor(path);
     Ok(DiskSpaceInfo {

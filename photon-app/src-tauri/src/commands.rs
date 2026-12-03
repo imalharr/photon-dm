@@ -627,10 +627,28 @@ pub fn open_file(path: String) -> Result<(), String> {
     if !target.exists() {
         return Err(format!("file does not exist: {}", target.display()));
     }
-    Command::new("xdg-open")
-        .arg(&target)
-        .spawn()
-        .map_err(|e| format!("failed to launch xdg-open: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", ""])
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("failed to open file: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("failed to launch open: {e}"))?;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("failed to launch xdg-open: {e}"))?;
+    }
     Ok(())
 }
 
@@ -645,10 +663,27 @@ pub fn open_folder(path: String) -> Result<(), String> {
     if !dir.exists() {
         return Err(format!("folder does not exist: {}", dir.display()));
     }
-    Command::new("xdg-open")
-        .arg(&dir)
-        .spawn()
-        .map_err(|e| format!("failed to launch xdg-open: {e}"))?;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("failed to launch explorer.exe: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("failed to launch open: {e}"))?;
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("failed to launch xdg-open: {e}"))?;
+    }
     Ok(())
 }
 
