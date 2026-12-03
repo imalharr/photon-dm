@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 //! Integration tests for `photon-core`: queues, concurrency, fake-clock schedules,
 //! crash recovery, cookies, checksums, IPC, socket permissions, and single-instance behavior.
 

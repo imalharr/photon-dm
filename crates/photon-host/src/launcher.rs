@@ -2,8 +2,12 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -50,10 +54,16 @@ pub fn find_app_binary() -> Option<PathBuf> {
         return Some(PathBuf::from(explicit));
     }
 
+    let bin_name = if cfg!(windows) {
+        "photon-app.exe"
+    } else {
+        "photon-app"
+    };
+
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
-        let sibling = dir.join("photon-app");
+        let sibling = dir.join(bin_name);
         if is_executable_file(&sibling) {
             return Some(sibling);
         }
@@ -61,7 +71,7 @@ pub fn find_app_binary() -> Option<PathBuf> {
 
     if let Some(path_os) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_os) {
-            let candidate = dir.join("photon-app");
+            let candidate = dir.join(bin_name);
             if is_executable_file(&candidate) {
                 return Some(candidate);
             }
@@ -180,12 +190,15 @@ pub async fn launch_app_and_wait(socket_path: &Path, timeout: Duration) -> Resul
 
             info!(binary = %bin.display(), "launching photon-app");
 
-            Command::new(&bin)
-                .stdin(Stdio::null())
+            let mut cmd = Command::new(&bin);
+            cmd.stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
-                .spawn()
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            cmd.process_group(0);
+            #[cfg(windows)]
+            cmd.creation_flags(0x0000_0200 | 0x0000_0008);
+            cmd.spawn()
                 .map_err(|err| format!("failed to launch '{}': {err}", bin.display()))?;
 
             launched_bin = Some(bin);
@@ -221,5 +234,12 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    #[cfg(unix)]
+    {
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
+    }
 }

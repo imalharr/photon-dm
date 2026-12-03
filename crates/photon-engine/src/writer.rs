@@ -1,7 +1,10 @@
 //! Positional file writer for preallocated `.part` files.
 
 use std::fs::{File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -87,13 +90,13 @@ impl PartWriter {
         Ok(())
     }
 
-    /// Writes `data` at `offset` using positional I/O (`pwrite` via `FileExt::write_all_at`).
+    /// Writes `data` at `offset` using positional I/O (`pwrite` on Unix, `seek_write` on Windows).
     pub async fn write_at(&self, offset: u64, data: Bytes) -> Result<(), DownloadError> {
         if data.is_empty() {
             return Ok(());
         }
         let file = Arc::clone(&self.file);
-        spawn_blocking(move || file.write_all_at(&data, offset))
+        spawn_blocking(move || write_all_at_platform(&file, &data, offset))
             .await
             .map_err(|err| DownloadError::Internal(format!("write_at task failed: {err}")))??;
         Ok(())
@@ -147,4 +150,25 @@ impl PartWriter {
     pub fn path(&self) -> &Path {
         &self.part_path
     }
+}
+
+#[cfg(unix)]
+fn write_all_at_platform(file: &File, data: &[u8], offset: u64) -> std::io::Result<()> {
+    file.write_all_at(data, offset)
+}
+
+#[cfg(windows)]
+fn write_all_at_platform(file: &File, mut data: &[u8], mut offset: u64) -> std::io::Result<()> {
+    while !data.is_empty() {
+        let written = file.seek_write(data, offset)?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write whole buffer at offset",
+            ));
+        }
+        data = &data[written..];
+        offset = offset.saturating_add(written as u64);
+    }
+    Ok(())
 }

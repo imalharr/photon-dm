@@ -1,12 +1,16 @@
 //! JSON-lines local IPC server and client over a Unix domain socket.
 
 use std::fmt;
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+#[cfg(windows)]
+use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -286,12 +290,18 @@ impl IpcServerHandle {
     }
 }
 
-/// Sends a single [`IpcRequest`] to the Unix socket at `socket_path` and returns the parsed [`IpcResponse`].
+/// Sends a single [`IpcRequest`] to the IPC endpoint at `socket_path` and returns the parsed [`IpcResponse`].
 pub async fn send_request(
     socket_path: impl AsRef<Path>,
     request: &IpcRequest,
 ) -> Result<IpcResponse, CoreError> {
+    #[cfg(unix)]
     let mut stream = UnixStream::connect(socket_path.as_ref()).await?;
+    #[cfg(windows)]
+    let mut stream = {
+        let addr = tokio::fs::read_to_string(socket_path.as_ref()).await?;
+        TcpStream::connect(addr.trim()).await?
+    };
     let mut line = serde_json::to_string(request)?;
     line.push('\n');
     stream.write_all(line.as_bytes()).await?;
@@ -354,6 +364,7 @@ pub async fn start_ipc_server(
         std::fs::create_dir_all(parent)?;
     }
 
+    #[cfg(unix)]
     if let Ok(meta) = std::fs::symlink_metadata(&socket_path) {
         if !meta.file_type().is_socket() {
             return Err(CoreError::Ipc(format!(
@@ -371,7 +382,23 @@ pub async fn start_ipc_server(
         std::fs::remove_file(&socket_path)?;
     }
 
+    #[cfg(windows)]
+    if socket_path.exists() {
+        if is_instance_running(&socket_path).await {
+            return Ok(IpcStartOutcome::AlreadyRunning);
+        }
+        let _ = std::fs::remove_file(&socket_path);
+    }
+
+    #[cfg(unix)]
     let listener = bind_private_unix_socket(&socket_path)?;
+    #[cfg(windows)]
+    let listener = {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        std::fs::write(&socket_path, addr.to_string())?;
+        listener
+    };
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     let path_for_task = socket_path.clone();
@@ -413,8 +440,11 @@ pub async fn start_ipc_server(
     }))
 }
 
-async fn handle_connection(stream: UnixStream, manager: Manager) -> Result<(), CoreError> {
-    let (read_half, mut write_half) = stream.into_split();
+async fn handle_connection<S>(stream: S, manager: Manager) -> Result<(), CoreError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
     loop {
@@ -484,8 +514,8 @@ fn dispatch_request(req: IpcRequest, manager: &Manager) -> IpcResponse {
     }
 }
 
-async fn write_response(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+async fn write_response<W: AsyncWrite + Unpin>(
+    writer: &mut W,
     resp: &IpcResponse,
 ) -> Result<(), CoreError> {
     let mut out = serde_json::to_string(resp)?;
@@ -520,6 +550,7 @@ async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
 /// permissions, and atomically renames the socket into place before removing the staging dir.
 /// Falls back to direct bind + chmod only if the staging path would approach the Linux `sun_path`
 /// 108-byte limit.
+#[cfg(unix)]
 fn bind_private_unix_socket(socket_path: &Path) -> Result<UnixListener, CoreError> {
     let parent = socket_path
         .parent()
