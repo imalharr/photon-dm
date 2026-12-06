@@ -228,7 +228,6 @@ jobs:
           shopt -s dotglob nullglob
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
-            --draft \
             --title "Photon ${GITHUB_REF_NAME}" \
             --generate-notes \
             release-artifacts/*

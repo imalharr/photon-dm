@@ -4092,7 +4092,7 @@ dependencies = [
 
 [[package]]
 name = "photon-app"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "futures-util",
@@ -4113,7 +4113,7 @@ dependencies = [
 
 [[package]]
 name = "photon-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "bytes",
@@ -4132,7 +4132,7 @@ dependencies = [
 
 [[package]]
 name = "photon-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "bytes",
@@ -4157,7 +4157,7 @@ dependencies = [
 
 [[package]]
 name = "photon-engine"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "axum",
  "bytes",
@@ -4178,7 +4178,7 @@ dependencies = [
 
 [[package]]
 name = "photon-host"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "photon-core",
  "serde",
