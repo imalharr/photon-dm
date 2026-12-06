@@ -3,15 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Photon — Downloads, engineered.</title>
+    <title>Photon — The Rust-native download engine for Linux & Windows</title>
     <meta
       name="description"
-      content="A native Linux download manager built in Rust. Multi-mirror HTTP racing, unified BitTorrent with 1-click video streaming, yt-dlp media probing, and automatic gaming/call bandwidth yield."
+      content="Multi-mirror HTTP racing, unified BitTorrent with selective files and 1-click mpv streaming, native yt-dlp probing, smart routing rules, and automatic gaming/call bandwidth yield. Available for Linux and Windows."
     />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
-      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&display=swap"
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500&family=Syne:wght@700;800&display=swap"
       rel="stylesheet"
     />
     <link rel="stylesheet" href="/src/styles.css" />
@@ -20,170 +20,156 @@
     <header class="nav">
       <div class="container nav-inner">
         <a href="#" class="brand">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square" stroke-linejoin="miter" aria-hidden="true">
             <path d="M2 12h7l5-6h8M9 12h13M9 12l5 6h8" />
           </svg>
           <span>Photon</span>
+          <span class="nav-ver mono">v0.5.1</span>
         </a>
         <nav class="nav-links" aria-label="Primary">
           <a href="#features">Features</a>
-          <a href="#install">Install</a>
-          <a href="https://github.com/imalharr/photon-dm/releases" target="_blank" rel="noreferrer">Changelog</a>
+          <a href="#live-demos">Engine</a>
+          <a href="#install">Download</a>
+          <a href="#faq">FAQ</a>
           <a href="https://github.com/imalharr/photon-dm" target="_blank" rel="noreferrer" class="nav-cta">GitHub</a>
         </nav>
       </div>
     </header>
 
     <main>
-      <section class="hero container">
-        <div class="hero-copy">
-          <p class="kicker">v0.4.0 · Linux & Windows · Rust + Tauri</p>
-          <h1>Downloads, engineered.</h1>
-          <p class="lead">
-            Multi-mirror HTTP racing, unified BitTorrent with 1-click video streaming,
-            native yt-dlp media probing, and automatic bandwidth yield when you game or hop on a call.
-          </p>
-          <div class="hero-actions">
-            <a href="#install" class="btn btn-primary">Download Photon</a>
-            <a href="https://github.com/imalharr/photon-dm" target="_blank" rel="noreferrer" class="btn">View source</a>
+      <!-- HERO -->
+      <section class="hero-wrap">
+        <div class="hero container">
+          <div class="hero-copy">
+            <a href="https://github.com/imalharr/photon-dm/releases/latest" target="_blank" rel="noreferrer" class="release-pill mono">
+              <span class="release-dot"></span>
+              <span>v0.5.1 is out — Now on Windows x64 &amp; Linux</span>
+            </a>
+            <h1>Downloads,<br />engineered.</h1>
+            <p class="lead">
+              A native desktop download engine built in Rust. Race multiple HTTP mirrors,
+              pick and stream BitTorrent files live in mpv, probe 4K media with yt-dlp,
+              and auto-yield bandwidth the second you launch a game.
+            </p>
+            <div class="hero-actions">
+              <a href="#install" class="btn btn-primary" id="hero-primary-cta">Download for Linux &amp; Windows</a>
+              <a href="https://github.com/imalharr/photon-dm/releases/latest" target="_blank" rel="noreferrer" class="btn">All releases</a>
+              <a href="https://github.com/imalharr/photon-dm" target="_blank" rel="noreferrer" class="btn btn-ghost">Source code</a>
+            </div>
+            <div class="hero-meta mono">
+              <span>Linux (.AppImage · .deb · .rpm · AUR)</span>
+              <span>Windows (.exe · .msi)</span>
+              <span>MIT / Open source</span>
+            </div>
           </div>
-        </div>
 
-        <div class="video-frame">
-          <video
-            id="launch-video"
-            controls
-            playsinline
-            preload="metadata"
-            poster="/screenshots/downloads.png"
-          >
-            <source src="/photon-launch-16x9.mp4" type="video/mp4" />
-          </video>
+          <div class="video-frame">
+            <div class="window-chrome">
+              <span class="win-dot"></span>
+              <span class="win-dot"></span>
+              <span class="win-dot"></span>
+              <span class="win-title mono">photon — launch film (60fps)</span>
+            </div>
+            <video
+              id="launch-video"
+              controls
+              playsinline
+              preload="metadata"
+              poster="/screenshots/downloads.png"
+            >
+              <source src="/photon-launch-16x9.mp4" type="video/mp4" />
+            </video>
+          </div>
         </div>
       </section>
 
+      <!-- TELEMETRY STRIP -->
       <section class="specs-strip">
         <div class="container specs-grid">
           <div class="spec-item">
             <span class="spec-val mono">16-lane</span>
-            <span class="spec-label">Segmented HTTP + mirror racing</span>
+            <span class="spec-label">Segmented HTTP + EMA mirror racing</span>
           </div>
           <div class="spec-item">
             <span class="spec-val mono">librqbit</span>
-            <span class="spec-label">Unified BitTorrent + sequential stream</span>
+            <span class="spec-label">Selective torrents + 1-click mpv stream</span>
           </div>
           <div class="spec-item">
             <span class="spec-val mono">Auto-yield</span>
-            <span class="spec-label">Throttles during games & voice calls</span>
+            <span class="spec-label">GameMode, PipeWire &amp; Win32 throttling</span>
           </div>
           <div class="spec-item">
-            <span class="spec-val mono">Zero bloat</span>
-            <span class="spec-label">Rust core, SQLite state, local-first</span>
+            <span class="spec-val mono">0 telemetry</span>
+            <span class="spec-label">Local SQLite state, zero cloud lock-in</span>
           </div>
         </div>
       </section>
 
-      <section id="features" class="section container">
-        <div class="section-head">
-          <h2>Built like an instrument, not a cluttered utility.</h2>
-          <p>Every panel is keyboard-first, instant-saving, and designed for high-throughput Linux desktops.</p>
-        </div>
-
-        <div class="showcase-tabs" role="tablist" aria-label="Product screens">
-          <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-screen="downloads">
-            Unified ledger
-          </button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="add">
-            HTTP, Torrents & yt-dlp
-          </button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="queues">
-            Smart queues
-          </button>
-          <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="settings">
-            Bandwidth yield & settings
-          </button>
-        </div>
-
-        <div class="showcase-stage" id="showcase-stage">
-          <img
-            id="showcase-img"
-            src="/screenshots/downloads.png"
-            alt="Photon unified downloads ledger with live telemetry console"
-          />
-        </div>
-
-        <div class="feature-grid">
-          <article class="feature-card">
-            <h3>Multi-mirror racing</h3>
-            <p>Attach alternate mirror URLs and let Photon's EMA throughput scorer race segments across mirrors with automatic failover.</p>
-          </article>
-          <article class="feature-card">
-            <h3>1-click torrent streaming</h3>
-            <p>Sequential piece prioritization over a local HTTP Range server launches mpv or VLC directly while a video torrent is still downloading.</p>
-          </article>
-          <article class="feature-card">
-            <h3>Gaming & call bandwidth yield</h3>
-            <p>Detects active games (including Proton/Wine) and mic-active voice calls on Linux, applying an ephemeral speed cap that restores automatically.</p>
-          </article>
-          <article class="feature-card">
-            <h3>yt-dlp format probing</h3>
-            <p>Paste any supported media URL to probe video/audio qualities and stream structured progress directly into the unified ledger.</p>
-          </article>
-          <article class="feature-card">
-            <h3>Scheduled queues & auto-unpack</h3>
-            <p>Schedule overnight bulk queues with human speed presets and automatically extract completed .zip, .tar.*, .7z, and .rar archives.</p>
-          </article>
-          <article class="feature-card">
-            <h3>Browser extension</h3>
-            <p>Intercepts downloads, magnets, and .torrent files from Firefox and Chromium via a lightweight native messaging host.</p>
-          </article>
-        </div>
-      </section>
-
-      <section class="section container" id="why-photon">
-        <div class="section-head">
-          <h2>Why Photon?</h2>
-          <p>Built for people who want native speed without giving up a real interface.</p>
-        </div>
-
-        <div class="compare-grid">
-          <div class="compare-card compare-photon">
-            <div class="compare-tag mono">PHOTON</div>
-            <h3>Native Rust + Tauri</h3>
-            <ul>
-              <li>Low RAM footprint, instant startup</li>
-              <li>16-lane HTTP + multi-mirror racing</li>
-              <li>Built-in BitTorrent, 1-click mpv streaming, yt-dlp</li>
-              <li>Auto-yields bandwidth during games & calls</li>
-            </ul>
+      <!-- HIGH-CONTRAST BONE BAND: PRODUCT SHOWCASE -->
+      <section id="features" class="band-bone">
+        <div class="section container">
+          <div class="section-head">
+            <h2>Built like an instrument, not a cluttered utility.</h2>
+            <p>Keyboard-first navigation, instant auto-save settings, smart routing rules, and a browser extension that stays out of your way.</p>
           </div>
-          <div class="compare-card">
-            <div class="compare-tag mono">ELECTRON WRAPPERS</div>
-            <h3>Heavy Chromium shells</h3>
-            <ul>
-              <li>300–600 MB RAM idle just to sit in your tray</li>
-              <li>Sluggish startup and janky scroll performance</li>
-              <li>Bolted-on plugins for torrents or media</li>
-              <li>No OS-aware gaming/call bandwidth yield</li>
-            </ul>
+
+          <div class="showcase-tabs" role="tablist" aria-label="Product screens">
+            <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-screen="downloads">
+              Unified ledger
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="add">
+              HTTP, Torrents &amp; yt-dlp
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="queues">
+              Smart queues
+            </button>
+            <button type="button" class="tab-btn" role="tab" aria-selected="false" data-screen="settings">
+              Rules &amp; settings
+            </button>
           </div>
-          <div class="compare-card">
-            <div class="compare-tag mono">CLI-ONLY TOOLS</div>
-            <h3>aria2 / curl / yt-dlp solo</h3>
-            <ul>
-              <li>Fast, but scattered across 4 separate tools</li>
-              <li>Manual flags, scripts, and terminal tabs</li>
-              <li>No unified ledger, live speed curve, or queue UI</li>
-              <li>No browser extension interception out of the box</li>
-            </ul>
+
+          <div class="showcase-stage" id="showcase-stage">
+            <img
+              id="showcase-img"
+              src="/screenshots/downloads.png"
+              alt="Photon unified downloads ledger with live telemetry console"
+            />
+          </div>
+
+          <div class="feature-grid">
+            <article class="feature-card">
+              <h3>Multi-mirror racing</h3>
+              <p>Attach alternate mirror URLs and let Photon's EMA throughput scorer race segments across mirrors with automatic failover.</p>
+            </article>
+            <article class="feature-card">
+              <h3>Selective torrents &amp; seeding</h3>
+              <p>Preview magnet or .torrent metadata before starting, pick only the files you want, and enforce upload caps and seeding ratios.</p>
+            </article>
+            <article class="feature-card">
+              <h3>1-click torrent streaming</h3>
+              <p>Sequential piece prioritization over a local HTTP Range server launches mpv or VLC directly while a video torrent is still downloading.</p>
+            </article>
+            <article class="feature-card">
+              <h3>Smart routing rules</h3>
+              <p>Define per-domain or filename-pattern rules that automatically route matching downloads into specific folders, queues, or speed caps.</p>
+            </article>
+            <article class="feature-card">
+              <h3>Browser extension v2</h3>
+              <p>One-click yt-dlp media grab on video pages, whole-page batch link grabber, and a live active-downloads badge on Firefox &amp; Chromium.</p>
+            </article>
+            <article class="feature-card">
+              <h3>Gaming &amp; call bandwidth yield</h3>
+              <p>Detects active games (GameMode, Proton/Wine, Win32) and active microphones, throttling cleanly and restoring your cap when you finish.</p>
+            </article>
           </div>
         </div>
       </section>
 
+      <!-- INTERACTIVE LIVE ENGINE DEMOS -->
       <section class="section container" id="live-demos">
         <div class="section-head">
           <h2>See the engine react in real time.</h2>
-          <p>Try the two features people switch to Photon for.</p>
+          <p>Test the two signature mechanics right in your browser.</p>
         </div>
 
         <div class="demo-grid">
@@ -191,7 +177,7 @@
             <div class="demo-head">
               <div>
                 <div class="compare-tag mono">AUTO-YIELD</div>
-                <h3>Gaming & call bandwidth yield</h3>
+                <h3>Gaming &amp; call bandwidth yield</h3>
               </div>
               <button type="button" class="btn btn-sm" id="demo-yield-btn">
                 Simulate game launch (cs2)
@@ -231,9 +217,72 @@
         </div>
       </section>
 
+      <!-- WHY PHOTON COMPARISON -->
+      <section class="section container" id="why-photon">
+        <div class="section-head">
+          <h2>Why Photon?</h2>
+          <p>Native speed without giving up a real desktop interface.</p>
+        </div>
+
+        <div class="compare-grid">
+          <div class="compare-card compare-photon">
+            <div class="compare-tag mono">PHOTON</div>
+            <h3>Native Rust + Tauri</h3>
+            <ul>
+              <li>Low RAM footprint, instant startup</li>
+              <li>16-lane HTTP + multi-mirror racing</li>
+              <li>Built-in BitTorrent, 1-click mpv streaming, yt-dlp</li>
+              <li>Auto-yields bandwidth during games &amp; calls</li>
+            </ul>
+          </div>
+          <div class="compare-card">
+            <div class="compare-tag mono">ELECTRON WRAPPERS</div>
+            <h3>Heavy Chromium shells</h3>
+            <ul>
+              <li>300–600 MB RAM idle just to sit in your tray</li>
+              <li>Sluggish startup and janky scroll performance</li>
+              <li>Bolted-on plugins for torrents or media</li>
+              <li>No OS-aware gaming/call bandwidth yield</li>
+            </ul>
+          </div>
+          <div class="compare-card">
+            <div class="compare-tag mono">CLI-ONLY TOOLS</div>
+            <h3>aria2 / curl / yt-dlp solo</h3>
+            <ul>
+              <li>Fast, but scattered across 4 separate tools</li>
+              <li>Manual flags, scripts, and terminal tabs</li>
+              <li>No unified ledger, live speed curve, or queue UI</li>
+              <li>No browser extension interception out of the box</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- MOBILE INCOMING TEASER -->
+      <section class="container">
+        <div class="mobile-banner">
+          <div class="mobile-copy">
+            <span class="mobile-tag mono">ROADMAP · INCOMING</span>
+            <h2>Photon Mobile is next.</h2>
+            <p>
+              The same Rust download core, selective BitTorrent engine, and clean Swiss ledger — engineered for your pocket.
+            </p>
+          </div>
+          <div class="mobile-art" aria-hidden="true">
+            <div class="phone-outline">
+              <div class="phone-notch"></div>
+              <svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square">
+                <path d="M2 12h7l5-6h8M9 12h13M9 12l5 6h8" />
+              </svg>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- INSTALL -->
       <section id="install" class="section container">
         <div class="section-head">
-          <h2>Install Photon</h2>
+          <h2>Download Photon v0.5.1</h2>
           <p>Native packages for Linux and Windows, or build from source in minutes.</p>
         </div>
 
@@ -250,11 +299,37 @@
           </div>
         </div>
       </section>
+
+      <!-- FAQ -->
+      <section id="faq" class="section container">
+        <div class="section-head">
+          <h2>Questions &amp; details</h2>
+        </div>
+
+        <div class="faq-list">
+          <details class="faq-item">
+            <summary>Does Photon collect any telemetry or require an account?</summary>
+            <p>No. Everything runs locally on your machine with SQLite persistence. Zero analytics, zero accounts, zero background phoning home.</p>
+          </details>
+          <details class="faq-item">
+            <summary>How does Gaming &amp; Call Bandwidth Yield work?</summary>
+            <p>On Linux, Photon watches Feral GameMode, `/proc` game/Proton processes, and PipeWire/ALSA mic capture streams. On Windows, it monitors Win32 game processes and the Windows microphone consent store. When triggered, it applies an ephemeral speed cap and restores your saved cap the moment you exit.</p>
+          </details>
+          <details class="faq-item">
+            <summary>Which browsers work with Extension v2?</summary>
+            <p>Firefox, Chrome, Chromium, Brave, Edge, Vivaldi, and Opera via a lightweight native messaging host (`photon-host`). Install scripts are included for both Linux (`install-native-host.sh`) and Windows (`install-native-host.ps1`).</p>
+          </details>
+          <details class="faq-item">
+            <summary>Can I stream a torrent before it finishes downloading?</summary>
+            <p>Yes. Any video torrent exposes a 1-click Stream video action that enables sequential piece prioritization and serves a local `127.0.0.1` HTTP Range stream straight into mpv, VLC, or your default player.</p>
+          </details>
+        </div>
+      </section>
     </main>
 
     <footer class="footer">
       <div class="container footer-inner">
-        <span>Photon · <a href="https://imalharr.dev" target="_blank" rel="noreferrer">imalharr.dev</a></span>
+        <span>Photon v0.5.1 · Built by <a href="https://imalharr.dev" target="_blank" rel="noreferrer">Malhar (imalharr.dev)</a></span>
         <div class="footer-links">
           <a href="https://github.com/imalharr/photon-dm" target="_blank" rel="noreferrer">GitHub</a>
           <a href="https://github.com/imalharr/photon-dm/releases" target="_blank" rel="noreferrer">Releases</a>

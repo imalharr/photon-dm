@@ -1,6 +1,7 @@
 import React from "react";
 import { Composition } from "remotion";
 import { PhotonLaunch } from "./PhotonLaunch";
+import { PhotonWindows9x16 } from "./PhotonWindows9x16";
 
 export const RemotionRoot: React.FC = () => {
   return (
@@ -22,6 +23,14 @@ export const RemotionRoot: React.FC = () => {
         width={1080}
         height={1920}
         defaultProps={{ orientation: "portrait" as const }}
+      />
+      <Composition
+        id="PhotonWindows9x16"
+        component={PhotonWindows9x16}
+        durationInFrames={1440}
+        fps={60}
+        width={1080}
+        height={1920}
       />
     </>
   );
